@@ -1,0 +1,154 @@
+>>> ▶️ Validation reçue (Bouton BOOT) !
+
+========================================================================================================================
+ 🚀 DÉMARRAGE DE LA DESCENTE AUTOMATIQUE (5000 ms -> 0 ms) — VÉLO (HW3) COUPE THÉOULE (HW2)
+    Astuce : vous pouvez appuyer sur [K] à tout moment pour interrompre la descente et afficher le bilan !
+========================================================================================================================
+
+  --- [PALIER #01/16 : Consigne pause OFF = 5000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 231 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 5100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #02/16 : Consigne pause OFF = 4000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 227 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 4100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #03/16 : Consigne pause OFF = 3000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 232 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 3100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #04/16 : Consigne pause OFF = 2000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 228 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 2100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #05/16 : Consigne pause OFF = 1000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 230 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 1100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #06/16 : Consigne pause OFF =  900 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 229 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 1000 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #07/16 : Consigne pause OFF =  800 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 231 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 900 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #08/16 : Consigne pause OFF =  700 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 230 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 800 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #09/16 : Consigne pause OFF =  600 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 230 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 700 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #10/16 : Consigne pause OFF =  500 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 230 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 600 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #11/16 : Consigne pause OFF =  400 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 228 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 500 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #12/16 : Consigne pause OFF =  300 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 0.0 W sous 231 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 400 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+
+  🛑 Interruption manuelle [K] demandée !
+
+########################################################################################################################
+ 📊 TABLEAU RÉCAPITULATIF — EXPÉRIENCE 25-5 : SEUIL DE PERTE D'HORLOGE SUR THÉOULE (HW 2.0)
+########################################################################################################################
+ Palier | Consigne OFF | Δt réel (ACK OFF->ON) | Charge sur Théoule | Horloge lue après coupure        | Verdict
+--------+--------------+-----------------------+--------------------+----------------------------------+----------------
+  #01   |    5000 ms   |        5100 ms        |     0.0 W (231 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #02   |    4000 ms   |        4100 ms        |     0.0 W (227 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #03   |    3000 ms   |        3100 ms        |     0.0 W (232 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #04   |    2000 ms   |        2100 ms        |     0.0 W (228 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #05   |    1000 ms   |        1100 ms        |     0.0 W (230 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #06   |     900 ms   |        1000 ms        |     0.0 W (229 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #07   |     800 ms   |         900 ms        |     0.0 W (231 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #08   |     700 ms   |         800 ms        |     0.0 W (230 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #09   |     600 ms   |         700 ms        |     0.0 W (230 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #10   |     500 ms   |         600 ms        |     0.0 W (230 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #11   |     400 ms   |         500 ms        |     0.0 W (228 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #12   |     300 ms   |         400 ms        |     0.0 W (231 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+########################################################################################################################
+
+
+>>> ▶️ Validation reçue (Moniteur Série) !
+
+========================================================================================================================
+ 🚀 DÉMARRAGE DE LA DESCENTE AUTOMATIQUE (5000 ms -> 0 ms) — VÉLO (HW3) COUPE THÉOULE (HW2)
+    Astuce : vous pouvez appuyer sur [K] à tout moment pour interrompre la descente et afficher le bilan !
+========================================================================================================================
+
+  --- [PALIER #01/16 : Consigne pause OFF = 5000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.2 W sous 227 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 5100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #02/16 : Consigne pause OFF = 4000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.3 W sous 232 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 4100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #03/16 : Consigne pause OFF = 3000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.2 W sous 228 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 3100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #04/16 : Consigne pause OFF = 2000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.3 W sous 229 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 2100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #05/16 : Consigne pause OFF = 1000 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.4 W sous 227 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 1100 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:07 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #06/16 : Consigne pause OFF =  900 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.5 W sous 231 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 1000 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #07/16 : Consigne pause OFF =  800 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.5 W sous 228 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 900 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+  --- [PALIER #08/16 : Consigne pause OFF =  700 ms] ---
+    1) THÉOULE calée à 05/12/2026 12:00:00 (Charge mesurée = 5.5 W sous 229 V)
+    2) Impulsion relais VÉLO exécutée : Δt réel (ACK OFF -> ACK ON) = 800 ms
+    3) 🎯 VERDICT THÉOULE : 01/01/2000 00:00:08 (AMNÉSIE!)  -> ⚡ HORLOGE PERDUE (AMNÉSIE)
+
+
+  🛑 Interruption manuelle [K] demandée !
+
+########################################################################################################################
+ 📊 TABLEAU RÉCAPITULATIF — EXPÉRIENCE 25-5 : SEUIL DE PERTE D'HORLOGE SUR THÉOULE (HW 2.0)
+########################################################################################################################
+ Palier | Consigne OFF | Δt réel (ACK OFF->ON) | Charge sur Théoule | Horloge lue après coupure        | Verdict
+--------+--------------+-----------------------+--------------------+----------------------------------+----------------
+  #01   |    5000 ms   |        5100 ms        |     5.2 W (227 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #02   |    4000 ms   |        4100 ms        |     5.3 W (232 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #03   |    3000 ms   |        3100 ms        |     5.2 W (228 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #04   |    2000 ms   |        2100 ms        |     5.3 W (229 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #05   |    1000 ms   |        1100 ms        |     5.4 W (227 V)  | 01/01/2000 00:00:07 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #06   |     900 ms   |        1000 ms        |     5.5 W (231 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #07   |     800 ms   |         900 ms        |     5.5 W (228 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+  #08   |     700 ms   |         800 ms        |     5.5 W (229 V)  | 01/01/2000 00:00:08 (AMNÉSIE!)  | ⚡ AMNÉSIE
+########################################################################################################################

@@ -1,0 +1,64 @@
+========================================================================================================================
+ 🔬 EXPÉRIENCE 25-3 (100% AUTOMATIQUE) SUR : THEOULE (HW 2.0) — MAC = 94:a9:a8:1a:37:0c
+========================================================================================================================
+  ✅ Connecté et authentifié (Hardware 2.0 | Relais=ON) ! Durée totale des 6 tests : ~65 secondes...
+
+  --- [TEST 1/5] Passage Heure d'Été UE : 29/03/2026 01:59:55 + attente 10 s ---
+    🎯 Horloge lue après 01:59:55 + 10s : 29/03/2026 02:00:06 (dt vers 04:00 = 7194 s) -> 29/03 02:00:06 -> CONTINU (Ignore DST)
+
+  --- [TEST 2/5] Passage Heure d'Hiver UE : 25/10/2026 02:59:55 + attente 10 s ---
+    🎯 Horloge lue après 02:59:55 + 10s : 25/10/2026 03:00:05 (dt vers 04:00 = 3595 s) -> 25/10 03:00:05 -> CONTINU (Ignore DST)
+
+  --- [TEST 3/5] Fin de mois de 31 jours : 31/01/2026 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/02/2026 (00:00:06, dt=3594 s) | Dernier slot >0 : 30j [25 -> 24], 12m [11 -> 10]
+
+  --- [TEST 4/5] Fin février NON bissextile : 28/02/2026 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/03/2026 (28 jours) (dt vers 01/03 01:00 = 3594 s) | Dernier slot >0 : 30j [24 -> 23], 12m [10 -> 10]
+
+  --- [TEST 5A/5] Février BISSEXTILE (2024) : 28/02/2024 23:59:55 + attente 10 s ---
+    🎯 Date lue : 29/02/2024 (Bissextile géré !) (dt vers 01/03 01:00 = 89994 s) | Dernier slot >0 : 30j [23 -> 22], 12m [10 -> 11]
+
+  --- [TEST 5B/5] Fin du 29 février 2024 : 29/02/2024 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/03/2024 (dt vers 01/03 01:00 = 3594 s) | Dernier slot >0 : 30j [22 -> 21], 12m [11 -> 10]
+
+  [REMISE EN ÉTAT] Synchronisation 03/12/2026 18:00:00 + pose sentinelle Timer...
+  ✅ Audit calendaire de [THEOULE (HW 2.0)] terminé !
+
+========================================================================================================================
+ 🔬 EXPÉRIENCE 25-3 (100% AUTOMATIQUE) SUR : VELO (HW 3.0) — MAC = a3:00:00:00:45:25
+========================================================================================================================
+  ✅ Connecté et authentifié (Hardware 3.0 | Relais=ON) ! Durée totale des 6 tests : ~65 secondes...
+
+  --- [TEST 1/5] Passage Heure d'Été UE : 29/03/2026 01:59:55 + attente 10 s ---
+    🎯 Horloge lue après 01:59:55 + 10s : 29/03/2026 02:00:05 (dt vers 04:00 = 7195 s) -> 29/03 02:00:05 -> CONTINU (Ignore DST)
+
+  --- [TEST 2/5] Passage Heure d'Hiver UE : 25/10/2026 02:59:55 + attente 10 s ---
+    🎯 Horloge lue après 02:59:55 + 10s : 25/10/2026 03:00:05 (dt vers 04:00 = 3595 s) -> 25/10 03:00:05 -> CONTINU (Ignore DST)
+
+  --- [TEST 3/5] Fin de mois de 31 jours : 31/01/2026 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/02/2026 (00:00:06, dt=3594 s) | Dernier slot >0 : 30j [25 -> 25], 12m [11 -> 10]
+
+  --- [TEST 4/5] Fin février NON bissextile : 28/02/2026 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/03/2026 (28 jours) (dt vers 01/03 01:00 = 3594 s) | Dernier slot >0 : 30j [25 -> 25], 12m [11 -> 10]
+
+  --- [TEST 5A/5] Février BISSEXTILE (2024) : 28/02/2024 23:59:55 + attente 10 s ---
+    🎯 Date lue : 29/02/2024 (Bissextile géré !) (dt vers 01/03 01:00 = 89994 s) | Dernier slot >0 : 30j [25 -> 25], 12m [11 -> 11]
+
+  --- [TEST 5B/5] Fin du 29 février 2024 : 29/02/2024 23:59:55 + attente 10 s ---
+    🎯 Date lue : 01/03/2024 (dt vers 01/03 01:00 = 3594 s) | Dernier slot >0 : 30j [25 -> 25], 12m [11 -> 10]
+
+  [REMISE EN ÉTAT] Synchronisation 03/12/2026 18:00:00 + pose sentinelle Timer...
+  ✅ Audit calendaire de [VELO (HW 3.0)] terminé !
+
+########################################################################################################################
+ 📊 BILAN COMPARATIF — EXPÉRIENCE 25-3 : CALENDRIER INTERNE RTC (THÉOULE HW 2.0 vs VÉLO HW 3.0)
+########################################################################################################################
+ Test Calendaire                         | THÉOULE (HW 2.0 / FW 1.24)                 | VÉLO (HW 3.0 / FW 1.30)
+-----------------------------------------+--------------------------------------------+--------------------------------------------
+ T1 : Heure d'Été (29/03/26 01:59:55)    | 29/03 02:00:06 -> CONTINU (Ignore DST)     | 29/03 02:00:05 -> CONTINU (Ignore DST)    
+ T2 : Heure d'Hiver (25/10/26 02:59:55)  | 25/10 03:00:05 -> CONTINU (Ignore DST)     | 25/10 03:00:05 -> CONTINU (Ignore DST)    
+ T3 : Mois 31j (31/01/26 -> 01/02/26)    | 01/02/2026 00:00 OK | J:25->24 | M:11->10  | 01/02/2026 00:00 OK | J:25->25 | M:11->10 
+ T4 : Non-bissextile (28/02/26 -> 01/03) | 28/02->01/03 OK | J:24->23 | M:10->10      | 28/02->01/03 OK | J:25->25 | M:11->10     
+ T5a: Bissextile (28/02/24 -> 29/02/24)  | 28/02->29/02 OK ! | J:23->22 | M:10->11    | 28/02->29/02 OK ! | J:25->25 | M:11->11   
+ T5b: Bissextile (29/02/24 -> 01/03/24)  | 29/02->01/03 OK ! | J:22->21 | M:11->10    | 29/02->01/03 OK ! | J:25->25 | M:11->10   
+########################################################################################################################

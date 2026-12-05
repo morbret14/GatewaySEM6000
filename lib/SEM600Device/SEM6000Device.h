@@ -1,9 +1,10 @@
 /*
- * SEM6000Device.h - Version 0.4.0 — "La Grande Réunification (One Roof for Two Hardwares : HW 2.0 & HW 3.0)"
+ * SEM6000Device.h - Version 0.4.1 — "La Grande Réunification (One Roof for Two Hardwares : HW 2.0 & HW 3.0)"
  * Interface unifiée BLE Bi-Génération pour Voltcraft SEM6000-FR :
  *   - Hardware 2.0 / Firmware 1.24 (MTU 23, caractéristique 0xFFF2 présente)
  *   - Hardware 3.0 / Firmware 1.30 (MTU 160, sans 0xFFF2, compteur Flash totalKwhWh actif)
  * Support hybride : PIN BCD (0..9999) & PIN32 Binaire (0x00000000..0xFFFFFFFF)
+ *   - v0.4.1 : Correctif polymorphisme 0x1700 sur HW 3.0 (changePin32 / resetPinToDefault : RX[5] reste à 0x00 sur HW 3.0).
  *
  * [Limites connues / TODO avant publication open-source publique] :
  *   - Sur HW 3.0 / FW 1.30, l'octet de checksum des historiques 0x0A00 (24h, omission des premiers slots de gauche)
@@ -18,9 +19,9 @@
 
 #define SEM6000_DEVICE_VERSION_MAJOR 0
 #define SEM6000_DEVICE_VERSION_MINOR 4
-#define SEM6000_DEVICE_VERSION_PATCH 0
-#define SEM6000_DEVICE_VERSION_HEX   0x000400
-#define SEM6000_DEVICE_VERSION_STR   "0.4.0"
+#define SEM6000_DEVICE_VERSION_PATCH 1
+#define SEM6000_DEVICE_VERSION_HEX   0x000401
+#define SEM6000_DEVICE_VERSION_STR   "0.4.1"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>

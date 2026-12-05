@@ -1,0 +1,672 @@
+/**
+ * @file ManagedSEM6000.cpp
+ * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.0 (Architecture Simplifiée & Monotone).
+ * @version 0.2.0
+ * @requires SEM6000Device >= v0.4.0 (SEM6000_DEVICE_VERSION_HEX >= 0x000400)
+ */
+
+#include "ManagedSEM6000.h"
+#include <cstring>
+#include <cstdio>
+
+ManagedSEM6000::ManagedSEM6000(const char* label,
+                               const char* macAddress,
+                               uint32_t pin,
+                               uint32_t absenceThresholdSec)
+    : m_pin(pin),
+      m_absenceThresholdSec(absenceThresholdSec >= 300UL ? absenceThresholdSec : 3600UL),
+      m_device(macAddress, pin),
+      m_nvsInitialized(false),
+      m_hasHourlySnap(false),
+      m_needsDecision(false),
+      m_perpetualIndexWh(0),
+      m_lastSavedIndexWh(0),
+      m_lastNvsSaveMillis(0),
+      m_lastCounterEpoch(0),
+      m_lastTotalKwh0400(0),
+      m_lastH23(0),
+      m_isHw3(false),
+      m_settingsCached(false),
+      m_inGreyZone(false),
+      m_cachedMaxPowerW(3680),
+      m_totalPollCount(0),
+      m_successPollCount(0) {
+    memset(m_lastHourlyWh, 0, sizeof(m_lastHourlyWh));
+
+    strncpy(m_label, label ? label : "SEM6000", sizeof(m_label) - 1);
+    m_label[sizeof(m_label) - 1] = '\0';
+
+    strncpy(m_mac, macAddress ? macAddress : "00:00:00:00:00:00", sizeof(m_mac) - 1);
+    m_mac[sizeof(m_mac) - 1] = '\0';
+
+    buildNvsNamespaceFromMac(m_mac);
+}
+
+ManagedSEM6000::~ManagedSEM6000() {
+    m_device.disconnect();
+}
+
+void ManagedSEM6000::buildNvsNamespaceFromMac(const char* mac) {
+    char hexOnly[13];
+    size_t idx = 0;
+    for (size_t i = 0; mac[i] != '\0' && idx < 12; i++) {
+        char c = mac[i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            hexOnly[idx++] = (c >= 'A' && c <= 'F') ? (char)(c + 32) : c;
+        }
+    }
+    hexOnly[idx] = '\0';
+    const char* suffix = (idx >= 6) ? (hexOnly + idx - 6) : hexOnly;
+    snprintf(m_nvsNamespace, sizeof(m_nvsNamespace), "sem_%.6s", suffix);
+}
+
+bool ManagedSEM6000::begin(uint32_t domoticzFloorWh) {
+    Preferences prefs;
+    if (!prefs.begin(m_nvsNamespace, true)) {
+        m_nvsInitialized = false;
+        if (domoticzFloorWh > 0) {
+            m_perpetualIndexWh = domoticzFloorWh;
+        }
+        return false;
+    }
+
+    m_nvsInitialized = prefs.getBool("init", false);
+    if (m_nvsInitialized) {
+        m_perpetualIndexWh = prefs.getULong("perp_wh", 0);
+        m_lastCounterEpoch = prefs.getULong("last_ep", 0);
+        m_lastTotalKwh0400 = prefs.getULong("last_0400", 0);
+        m_lastH23          = prefs.getUShort("last_h23", 0);
+        m_needsDecision    = prefs.getBool("anomaly", false);
+
+        size_t snapBytes = prefs.getBytes("h_snap", m_lastHourlyWh, sizeof(m_lastHourlyWh));
+        m_hasHourlySnap  = (snapBytes == sizeof(m_lastHourlyWh));
+
+        if (domoticzFloorWh > m_perpetualIndexWh) {
+            m_perpetualIndexWh = domoticzFloorWh;
+        }
+        m_lastSavedIndexWh  = m_perpetualIndexWh;
+        m_lastNvsSaveMillis = millis();
+    } else if (domoticzFloorWh > 0) {
+        m_perpetualIndexWh = domoticzFloorWh;
+    }
+
+    prefs.end();
+    return true;
+}
+
+bool ManagedSEM6000::saveToNvs(bool forceNow) {
+    if (!m_nvsInitialized) return false;
+
+    uint32_t nowMs = millis();
+    uint32_t unsavedDelta = (m_perpetualIndexWh >= m_lastSavedIndexWh)
+                                ? (m_perpetualIndexWh - m_lastSavedIndexWh)
+                                : 0;
+    bool intervalElapsed = (nowMs - m_lastNvsSaveMillis) >= NVS_SAVE_INTERVAL_MS;
+
+    if (!forceNow && unsavedDelta < NVS_SAVE_DELTA_WH_THRESHOLD && !intervalElapsed) {
+        return false;
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(m_nvsNamespace, false)) {
+        return false;
+    }
+
+    prefs.putBool("init", true);
+    prefs.putULong("perp_wh", m_perpetualIndexWh);
+    prefs.putULong("last_ep", m_lastCounterEpoch);
+    prefs.putULong("last_0400", m_lastTotalKwh0400);
+    prefs.putUShort("last_h23", m_lastH23);
+    prefs.putBool("anomaly", m_needsDecision);
+    if (m_hasHourlySnap) {
+        prefs.putBytes("h_snap", m_lastHourlyWh, sizeof(m_lastHourlyWh));
+    }
+    prefs.end();
+
+    m_lastSavedIndexWh  = m_perpetualIndexWh;
+    m_lastNvsSaveMillis = nowMs;
+    return true;
+}
+
+bool ManagedSEM6000::resetNvsBaseline(uint32_t initialFloorWh) {
+    Preferences prefs;
+    if (!prefs.begin(m_nvsNamespace, false)) {
+        return false;
+    }
+    prefs.clear();
+    prefs.end();
+
+    m_nvsInitialized   = false;
+    m_hasHourlySnap    = false;
+    m_needsDecision    = false;
+    m_perpetualIndexWh = initialFloorWh;
+    m_lastSavedIndexWh = 0;
+    m_lastCounterEpoch = 0;
+    m_lastTotalKwh0400 = 0;
+    m_lastH23          = 0;
+    memset(m_lastHourlyWh, 0, sizeof(m_lastHourlyWh));
+    return true;
+}
+
+bool ManagedSEM6000::isEspTimeInPreBasculeWindow(const struct tm& espTm) {
+    int secInHour = espTm.tm_min * 60 + espTm.tm_sec;
+    // Fenêtre d'interdiction côté ESP32 : de HH:58:30 (3510 s) jusqu'à (HH+1):00:29 (29 s)
+    return (secInHour >= (58 * 60 + 30)) || (secInHour < 30);
+}
+
+/**
+ * @brief Utilisé UNIQUEMENT en sortie de ZONE_GRISE (ou entre HH:00:30 et HH:01:30) :
+ *        Vérifie via la Sonde Timer si T_prise a elle aussi franchi HH:00:00 (ou est en l'an 2000 post-coupure)
+ *        afin de ne jamais recaler une prise retardataire en arrière de la bascule horaire !
+ */
+bool ManagedSEM6000::verifyPlugReadyPastBascule(const struct tm& espTm,
+                                                bool currentRelayOn,
+                                                bool& outPlugPastOrAmnesic,
+                                                bool& outUserTimerActive,
+                                                int32_t& outDriftSec) {
+    outPlugPastOrAmnesic = false;
+    outUserTimerActive   = false;
+    outDriftSec          = 0;
+
+    struct tm tmCopy = espTm;
+    time_t espEpoch = mktime(&tmCopy);
+    if (espEpoch <= 0) return false;
+
+    // 1. Lecture préalable de 0x0900 : respect d'un éventuel timer utilisateur futur !
+    //    (Enseignement exp_25_1 : sur HW 3.0, Act reste non nul après expiration naturelle ;
+    //     un timer utilisateur n'est donc réellement actif que si Act != 0 ET cible > espEpoch !)
+    SEMTimerStatus stInit;
+    if (m_device.getTimerStatus(stInit) != SEM_OK) {
+        return false;
+    }
+    if (stInit.active && stInit.targetDay >= 1 && stInit.targetMonth >= 1) {
+        struct tm targetUser = {};
+        targetUser.tm_year = (int)(2000 + stInit.targetYear) - 1900;
+        targetUser.tm_mon  = (int)stInit.targetMonth - 1;
+        targetUser.tm_mday = (int)stInit.targetDay;
+        targetUser.tm_hour = (int)stInit.targetHour;
+        targetUser.tm_min  = (int)stInit.targetMin;
+        targetUser.tm_sec  = (int)stInit.targetSec;
+        time_t userTargetEpoch = mktime(&targetUser);
+        if (userTargetEpoch > espEpoch) {
+            outUserTimerActive = true;
+            return true;
+        }
+    }
+
+    // 2. Armement furtif d'une cible à espEpoch + 86400 s (+24 h)
+    time_t probeTargetEpoch = espEpoch + 86400;
+    struct tm probeTargetTm;
+    localtime_r(&probeTargetEpoch, &probeTargetTm);
+
+    if (m_device.setTimerAbs(currentRelayOn,
+                             (uint8_t)probeTargetTm.tm_sec,
+                             (uint8_t)probeTargetTm.tm_min,
+                             (uint8_t)probeTargetTm.tm_hour,
+                             (uint8_t)probeTargetTm.tm_mday,
+                             (uint8_t)(probeTargetTm.tm_mon + 1),
+                             (uint16_t)(probeTargetTm.tm_year + 1900)) != SEM_OK) {
+        m_device.stopTimer();
+        return false;
+    }
+
+    SEMTimerStatus stArmed;
+    SEM6000Status stGet = m_device.getTimerStatus(stArmed);
+    m_device.stopTimer();
+
+    if (stGet != SEM_OK || stArmed.presetSeconds == 0) {
+        return false;
+    }
+
+    outDriftSec = 86400L - (int32_t)stArmed.presetSeconds;
+
+    // Si |outDriftSec| > 3600 s (ex: RTC en l'an 2000 post-coupure, ou déréglage massif > 1h),
+    // la remise à l'heure immédiate est sûre et indispensable !
+    if (outDriftSec > 3600L || outDriftSec < -3600L) {
+        outPlugPastOrAmnesic = true;
+        return true;
+    }
+
+    // Sinon, calcul de l'heure exacte de la prise : T_prise = espEpoch + outDriftSec
+    time_t plugEpoch = espEpoch + (time_t)outDriftSec;
+    struct tm plugTm;
+    localtime_r(&plugEpoch, &plugTm);
+
+    // Début de l'heure courante de l'ESP32 (HH:00:00) :
+    time_t espCurrentHourStart = espEpoch - (time_t)(espTm.tm_min * 60 + espTm.tm_sec);
+
+    // La prise est prête à recevoir setDateTime(T_ESP32) sans revenir avant la bascule SI ET SEULEMENT SI
+    // T_prise >= HH:00:05 (elle a elle-même franchi sa bascule HH:00:00 avec au moins 5 s de marge !)
+    outPlugPastOrAmnesic = (plugEpoch >= (espCurrentHourStart + 5));
+    (void)plugTm;
+    return true;
+}
+
+/**
+ * @brief Détecte par pure comparaison des données (zéro horloge !) si le vecteur 24h de HW 2.0
+ *        s'est décalé de k crans vers la gauche (k = 1 lors d'une rotation d'heure pile normale).
+ *        Retourne 0 si aucun décalage net n'est prouvé par les slots passés, ou k (1..23).
+ */
+int ManagedSEM6000::detectHw2ShiftSteps(const uint16_t currentHourly[24]) const {
+    if (!m_hasHourlySnap) return 0;
+
+    // Vérifier d'abord s'il existait au moins un slot non nul dans l'empreinte précédente [1..22]
+    bool anyNonZeroHistory = false;
+    for (int i = 1; i <= 22; i++) {
+        if (m_lastHourlyWh[i] > 0) {
+            anyNonZeroHistory = true;
+            break;
+        }
+    }
+
+    if (anyNonZeroHistory) {
+        // Test k = 1 (rotation d'une heure pile : current[0..21] == last[1..22] ET current[22] >= last[23])
+        bool matchShift1 = (currentHourly[22] >= m_lastHourlyWh[23]);
+        if (matchShift1) {
+            for (int i = 0; i <= 21; i++) {
+                if (currentHourly[i] != m_lastHourlyWh[i + 1]) {
+                    matchShift1 = false;
+                    break;
+                }
+            }
+        }
+        if (matchShift1) {
+            // Pour distinguer k=0 de k=1 quand tous les slots valent la même chose, vérifier que k=0 ne matche pas !
+            bool matchShift0 = (currentHourly[23] >= m_lastHourlyWh[23]);
+            if (matchShift0) {
+                for (int i = 0; i <= 22; i++) {
+                    if (currentHourly[i] != m_lastHourlyWh[i]) {
+                        matchShift0 = false;
+                        break;
+                    }
+                }
+            }
+            if (!matchShift0) {
+                return 1;
+            }
+        }
+    }
+
+    // Cas où H[0..22] étaient tous à 0 mais l'heure qui vient de se fermer avait consommé > 0 Wh :
+    // H[23] a chuté (current[23] < m_lastH23) ET l'énergie fermée se retrouve dans H[22] (current[22] >= m_lastH23 > 0) !
+    if (m_lastH23 > 0 && currentHourly[23] < m_lastH23 && currentHourly[22] >= m_lastH23) {
+        return 1;
+    }
+
+    return 0;
+}
+
+bool ManagedSEM6000::setRelayStateImmediate(bool turnOn) {
+    bool ok = false;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        if (m_device.connect(5000)) {
+            if (m_device.authenticate32(m_pin) == SEM_OK) {
+                if (m_device.setRelayState(turnOn) == SEM_OK) {
+                    ok = true;
+                }
+            }
+            m_device.disconnect();
+            break;
+        }
+        delay(200);
+    }
+    return ok;
+}
+
+bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outReport, uint32_t domoticzFloorWh) {
+    memset(&outReport, 0, sizeof(outReport));
+    m_totalPollCount++;
+
+    if (domoticzFloorWh > m_perpetualIndexWh) {
+        m_perpetualIndexWh = domoticzFloorWh;
+    }
+
+    // =================================================================================================================
+    // ÉTAPE 1 — PRÉ-FILTRE HORAIRE DE L'ESP32 (Point A : 58:30 -> 00:29 = ZONE_GRISE immédiate)
+    // =================================================================================================================
+    if (isEspTimeInPreBasculeWindow(espTime)) {
+        m_inGreyZone                 = true;
+        outReport.pollSuccess        = true;
+        outReport.isHw3              = m_isHw3;
+        outReport.inGreyZonePriority = true;
+        outReport.syncStatus         = SYNC_DEFERRED_ESP_GUARD;
+        outReport.indexMode          = INDEX_WAIT_GREY_ZONE;
+        outReport.perpetualIndexWh   = m_perpetualIndexWh;
+        outReport.needsUserDecision  = m_needsDecision;
+        return true;
+    }
+
+    // =================================================================================================================
+    // ÉTAPE 2 — CONNEXION BLE SÉQUENTIELLE & AUTHENTIFICATION PIN (0x1700)
+    // =================================================================================================================
+    bool connected = false;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        if (m_device.connect(5000)) {
+            connected = true;
+            break;
+        }
+        delay(250);
+    }
+    if (!connected) {
+        return false;
+    }
+
+    m_isHw3 = m_device.isHardwareV3();
+    outReport.isHw3 = m_isHw3;
+
+    if (m_device.authenticate32(m_pin) != SEM_OK) {
+        m_device.disconnect();
+        return false;
+    }
+
+    // Lecture rapide 0x0400 avant Sync pour connaître l'état actuel du relais (nécessaire si Sonde Zone Grise)
+    SEMTelemetry tel;
+    if (m_device.captureMeasurement(tel) != SEM_OK) {
+        m_device.disconnect();
+        return false;
+    }
+
+    outReport.relayOn         = tel.relayState;
+    outReport.powerWatts      = tel.powerWatts;
+    outReport.voltageVolts    = tel.voltageVolts;
+    outReport.currentAmperes  = tel.currentAmperes;
+    outReport.rawTotalKwh0400 = tel.totalKwhWh;
+
+    // =================================================================================================================
+    // ÉTAPE 3 — SYNCHRONISATION HORAIRE SYSTÉMATIQUE (Point A : débouclage ZONE_GRISE ou Sync directe)
+    // =================================================================================================================
+    struct tm freshEsp = espTime;
+    getLocalTime(&freshEsp, 50);
+
+    // Si la prise sort de ZONE_GRISE ou si on est tout près du début d'heure (00:30 <= mm:ss < 01:30),
+    // on vérifie d'abord T_prise via la Sonde Timer pour s'interdire de la ramener avant HH:00:00 !
+    int secInHour = freshEsp.tm_min * 60 + freshEsp.tm_sec;
+    bool nearPostBascule = m_inGreyZone || (secInHour >= 30 && secInHour < 90);
+
+    if (nearPostBascule) {
+        bool pastOrAmnesic   = false;
+        bool userTimerActive = false;
+        int32_t driftSec     = 0;
+
+        if (verifyPlugReadyPastBascule(freshEsp, tel.relayState, pastOrAmnesic, userTimerActive, driftSec)) {
+            outReport.plugDriftAtUnblockSec = driftSec;
+
+            if (userTimerActive) {
+                // Un timer utilisateur futur est en cours : on sort de zone grise sans toucher l'heure ni le timer
+                m_inGreyZone         = false;
+                outReport.syncStatus = SYNC_SKIPPED_USER_TIMER;
+            } else if (!pastOrAmnesic) {
+                // La prise retarde de quelques secondes et est ENCORE à (HH-1):59:xx !
+                // On la maintient en ZONE_GRISE prioritaire sans lui envoyer setDateTime !
+                m_device.disconnect();
+                m_inGreyZone                 = true;
+                outReport.pollSuccess        = true;
+                outReport.inGreyZonePriority = true;
+                outReport.syncStatus         = SYNC_DEFERRED_PLUG_LAGGING;
+                outReport.indexMode          = INDEX_WAIT_GREY_ZONE;
+                outReport.perpetualIndexWh   = m_perpetualIndexWh;
+                outReport.needsUserDecision  = m_needsDecision;
+                return true;
+            } else {
+                // T_prise a elle aussi franchi HH:00:00 (ou était en l'an 2000) -> setDateTime autorisé en toute sécurité !
+                getLocalTime(&freshEsp, 50);
+                m_device.setDateTime((uint8_t)freshEsp.tm_sec,
+                                     (uint8_t)freshEsp.tm_min,
+                                     (uint8_t)freshEsp.tm_hour,
+                                     (uint8_t)freshEsp.tm_mday,
+                                     (uint8_t)(freshEsp.tm_mon + 1),
+                                     (uint16_t)(freshEsp.tm_year + 1900));
+                m_inGreyZone         = false;
+                outReport.syncStatus = SYNC_PERFORMED_UNBLOCK;
+            }
+        } else {
+            // Échec transitoire de lecture 0x0900 : par prudence autour de 00:30..01:30, maintenir en zone grise
+            m_device.disconnect();
+            m_inGreyZone                 = true;
+            outReport.pollSuccess        = true;
+            outReport.inGreyZonePriority = true;
+            outReport.syncStatus         = SYNC_DEFERRED_PLUG_LAGGING;
+            outReport.indexMode          = INDEX_WAIT_GREY_ZONE;
+            outReport.perpetualIndexWh   = m_perpetualIndexWh;
+            outReport.needsUserDecision  = m_needsDecision;
+            return true;
+        }
+    } else {
+        // Régime nominal hors abords d'heure pile (01:30 <= mm:ss < 58:30) :
+        // setDateTime systématique (zéro commande 0x0800, guérit et démasque automatiquement toute coupure !)
+        getLocalTime(&freshEsp, 50);
+        m_device.setDateTime((uint8_t)freshEsp.tm_sec,
+                             (uint8_t)freshEsp.tm_min,
+                             (uint8_t)freshEsp.tm_hour,
+                             (uint8_t)freshEsp.tm_mday,
+                             (uint8_t)(freshEsp.tm_mon + 1),
+                             (uint16_t)(freshEsp.tm_year + 1900));
+        m_inGreyZone         = false;
+        outReport.syncStatus = SYNC_PERFORMED_NOMINAL;
+    }
+
+    outReport.inGreyZonePriority = m_inGreyZone;
+
+    // =================================================================================================================
+    // ÉTAPE 4 — COLLECTE DES PARAMÈTRES (0x1000 en cache) & DE L'HISTORIQUE 24H DÉMASQUÉ (0x0A00)
+    // =================================================================================================================
+    if (!m_settingsCached) {
+        SEMSettings cfg;
+        if (m_device.requestSettings(cfg) == SEM_OK) {
+            m_cachedMaxPowerW = (cfg.maxPowerWatts > 0) ? cfg.maxPowerWatts : 3680;
+            m_settingsCached  = true;
+        }
+    }
+    outReport.maxPowerWatts = m_cachedMaxPowerW;
+
+    if (m_cachedMaxPowerW > 0) {
+        outReport.loadPercent = (tel.powerWatts * 100.0f) / (float)m_cachedMaxPowerW;
+    }
+    if (outReport.loadPercent >= 100.0f) {
+        outReport.loadState = LOAD_OVERLOAD_100;
+    } else if (outReport.loadPercent >= 85.0f) {
+        outReport.loadState = LOAD_WARNING_85;
+    } else {
+        outReport.loadState = LOAD_NOMINAL;
+    }
+
+    uint16_t hourlyWh[24] = {0};
+    if (m_device.requestDayHistory(hourlyWh) != SEM_OK) {
+        m_device.disconnect();
+        return false;
+    }
+
+    // Calcul du temps écoulé depuis le dernier index construit (Point B : détection d'Absence)
+    struct tm nowCopy = freshEsp;
+    time_t nowEpochTmp = mktime(&nowCopy);
+    uint32_t nowEpoch = (nowEpochTmp > 0) ? (uint32_t)nowEpochTmp : 0;
+
+    uint32_t elapsedAbsenceSec = 0;
+    if (m_nvsInitialized && m_lastCounterEpoch > 0 && nowEpoch >= m_lastCounterEpoch) {
+        elapsedAbsenceSec = nowEpoch - m_lastCounterEpoch;
+    }
+    outReport.elapsedSinceLastCounterSec = elapsedAbsenceSec;
+
+    // Si HW 2.0 revient d'une longue absence (> 23 heures), lire aussi les 30 jours en Flash (0x0B00) avant de déconnecter
+    uint32_t dailyWh[30] = {0};
+    bool hasDailyForRecovery = false;
+    if (!m_isHw3 && m_nvsInitialized && elapsedAbsenceSec > (23UL * 3600UL)) {
+        if (m_device.requestMonthHistory(dailyWh) == SEM_OK) {
+            hasDailyForRecovery = true;
+        }
+    }
+
+    m_device.disconnect();
+
+    uint32_t sum24h = 0;
+    for (int i = 0; i < 24; i++) {
+        sum24h += hourlyWh[i];
+    }
+    uint16_t h22 = hourlyWh[22];
+    uint16_t h23 = hourlyWh[23];
+
+    outReport.rawH22Wh          = h22;
+    outReport.rawH23Wh          = h23;
+    outReport.rawSum24hWh       = sum24h;
+    outReport.rawPlugApparentWh = m_isHw3 ? (tel.totalKwhWh + h23) : sum24h;
+
+    // =================================================================================================================
+    // ÉTAPE 5 — CALCUL MONOTONE DE L'INDEX PERPÉTUEL (Point B : 100 % piloté par les données)
+    // =================================================================================================================
+    int32_t deltaWh = 0;
+    bool forceSave  = false;
+
+    if (!m_nvsInitialized) {
+        // 1er démarrage (ou reprise après resetNvsBaseline) : ancrage sur max(plancher Domoticz/initial, compteur prise)
+        uint32_t seedWh = outReport.rawPlugApparentWh;
+        if (m_perpetualIndexWh > seedWh) {
+            seedWh = m_perpetualIndexWh;
+        }
+        m_perpetualIndexWh = seedWh;
+        m_lastTotalKwh0400 = m_isHw3 ? tel.totalKwhWh : 0;
+        m_lastH23          = h23;
+        m_lastCounterEpoch = nowEpoch;
+        memcpy(m_lastHourlyWh, hourlyWh, sizeof(m_lastHourlyWh));
+        m_hasHourlySnap    = true;
+        m_nvsInitialized   = true;
+        outReport.indexMode = INDEX_INITIAL_SEED;
+        forceSave           = true;
+    } else if (m_isHw3 && tel.totalKwhWh < m_lastTotalKwh0400) {
+        // Rupture physique sur HW 3.0 : le compteur Flash totalKwhWh a reculé (resetConsumptionData ou factoryReset) !
+        // On lève le drapeau Point C ("needs_decision") sans jamais reculer l'Index Perpétuel.
+        m_needsDecision     = true;
+        m_lastTotalKwh0400  = tel.totalKwhWh;
+        m_lastH23           = h23;
+        m_lastCounterEpoch  = nowEpoch;
+        memcpy(m_lastHourlyWh, hourlyWh, sizeof(m_lastHourlyWh));
+        outReport.indexMode = INDEX_NEEDS_DECISION;
+        forceSave           = true;
+    } else if (elapsedAbsenceSec > m_absenceThresholdSec) {
+        // -------------------------------------------------------------------------------------------------------------
+        // RÉGIME B2 : RECONSTITUTION POST-ABSENCE (ΔT > Seuil_Absence)
+        // -------------------------------------------------------------------------------------------------------------
+        if (m_isHw3) {
+            int32_t recDelta = (int32_t)(tel.totalKwhWh - m_lastTotalKwh0400)
+                             + (int32_t)h23
+                             - (int32_t)m_lastH23;
+            if (recDelta < 0) recDelta = 0;
+            deltaWh = recDelta;
+        } else {
+            // HW 2.0 : nombre d'heures entières traversées entre m_lastCounterEpoch et nowEpoch
+            uint32_t prevHourIdx = m_lastCounterEpoch / 3600UL;
+            uint32_t currHourIdx = nowEpoch / 3600UL;
+            uint32_t hoursCrossed = (currHourIdx > prevHourIdx) ? (currHourIdx - prevHourIdx) : 0;
+
+            if (hoursCrossed == 0) {
+                deltaWh = (h23 >= m_lastH23) ? (int32_t)(h23 - m_lastH23) : (int32_t)h23;
+            } else if (hoursCrossed <= 23UL) {
+                // Les hoursCrossed heures fermées résident en Flash dans H[23 - hoursCrossed .. 22] !
+                int32_t closedSum = 0;
+                int startSlot = 23 - (int)hoursCrossed;
+                for (int s = startSlot; s <= 22; s++) {
+                    closedSum += (int32_t)hourlyWh[s];
+                }
+                int32_t recDelta = closedSum - (int32_t)m_lastH23 + (int32_t)h23;
+                if (recDelta < 0) recDelta = 0;
+                deltaWh = recDelta;
+            } else if (hasDailyForRecovery && elapsedAbsenceSec <= (29UL * 86400UL)) {
+                // Absence de 1 à 29 jours : reconstitution via dailyWh[0..29] en Flash + heure en cours H[23]
+                uint32_t prevDayIdx = m_lastCounterEpoch / 86400UL;
+                uint32_t currDayIdx = nowEpoch / 86400UL;
+                uint32_t daysCrossed = (currDayIdx > prevDayIdx) ? (currDayIdx - prevDayIdx) : 1UL;
+                if (daysCrossed > 29UL) daysCrossed = 29UL;
+
+                int32_t daysSum = 0;
+                int startDaySlot = 29 - (int)daysCrossed;
+                for (int d = startDaySlot; d <= 29; d++) {
+                    daysSum += (int32_t)dailyWh[d];
+                }
+                int32_t recDelta = daysSum + (int32_t)h23 - (int32_t)m_lastH23;
+                if (recDelta < 0) recDelta = 0;
+                deltaWh = recDelta;
+            } else {
+                // Absence au-delà de 29 jours sur HW 2.0 -> lever le drapeau Point C ("Nouvelle Histoire")
+                m_needsDecision = true;
+            }
+        }
+
+        m_perpetualIndexWh += (uint32_t)deltaWh;
+        m_lastTotalKwh0400  = m_isHw3 ? tel.totalKwhWh : 0;
+        m_lastH23           = h23;
+        m_lastCounterEpoch  = nowEpoch;
+        memcpy(m_lastHourlyWh, hourlyWh, sizeof(m_lastHourlyWh));
+        m_hasHourlySnap     = true;
+        outReport.indexMode = m_needsDecision ? INDEX_NEEDS_DECISION : INDEX_ABSENCE_RECOVERY;
+        forceSave           = true;
+    } else if (m_isHw3) {
+        // -------------------------------------------------------------------------------------------------------------
+        // RÉGIME B1 NOMINAL — HARDWARE 3.0 (piloté exclusivement par totalKwhWh et H[23])
+        // -------------------------------------------------------------------------------------------------------------
+        if (tel.totalKwhWh > m_lastTotalKwh0400) {
+            int32_t rollDelta = (int32_t)(tel.totalKwhWh - m_lastTotalKwh0400)
+                              + (int32_t)h23
+                              - (int32_t)m_lastH23;
+            if (rollDelta < 0) rollDelta = 0;
+            deltaWh             = rollDelta;
+            outReport.indexMode = INDEX_NOMINAL_ROLLOVER;
+            forceSave           = true;
+        } else if (h23 >= m_lastH23) {
+            deltaWh             = (int32_t)(h23 - m_lastH23);
+            outReport.indexMode = INDEX_NOMINAL_SAME_HOUR;
+        } else {
+            // H[23] < m_lastH23 à totalKwhWh constant : coupure secteur ayant effacé H[23] en RAM.
+            // Les Wh d'avant coupure sont déjà acquis dans m_perpetualIndexWh -> on ajoute simplement le nouveau H[23].
+            deltaWh             = (int32_t)h23;
+            outReport.indexMode = INDEX_NOMINAL_RAM_RESET;
+            forceSave           = true;
+        }
+
+        m_perpetualIndexWh += (uint32_t)deltaWh;
+        m_lastTotalKwh0400  = tel.totalKwhWh;
+        m_lastH23           = h23;
+        m_lastCounterEpoch  = nowEpoch;
+        memcpy(m_lastHourlyWh, hourlyWh, sizeof(m_lastHourlyWh));
+        m_hasHourlySnap     = true;
+    } else {
+        // -------------------------------------------------------------------------------------------------------------
+        // RÉGIME B1 NOMINAL — HARDWARE 2.0 (piloté à 100 % par les données 0x0A00, ZÉRO horloge ESP32 !)
+        // -------------------------------------------------------------------------------------------------------------
+        int shiftSteps = detectHw2ShiftSteps(hourlyWh);
+
+        if (shiftSteps == 1) {
+            int32_t remainderClosedHour = (int32_t)h22 - (int32_t)m_lastH23;
+            if (remainderClosedHour < 0) remainderClosedHour = 0;
+            deltaWh             = remainderClosedHour + (int32_t)h23;
+            outReport.indexMode = INDEX_NOMINAL_ROLLOVER;
+            forceSave           = true;
+        } else if (h23 >= m_lastH23) {
+            deltaWh             = (int32_t)(h23 - m_lastH23);
+            outReport.indexMode = INDEX_NOMINAL_SAME_HOUR;
+        } else {
+            // H[23] < m_lastH23 sans glissement dans H[22] : coupure secteur en cours d'heure absorbée sans recul
+            deltaWh             = (int32_t)h23;
+            outReport.indexMode = INDEX_NOMINAL_RAM_RESET;
+            forceSave           = true;
+        }
+
+        m_perpetualIndexWh += (uint32_t)deltaWh;
+        m_lastH23           = h23;
+        m_lastCounterEpoch  = nowEpoch;
+        memcpy(m_lastHourlyWh, hourlyWh, sizeof(m_lastHourlyWh));
+        m_hasHourlySnap     = true;
+    }
+
+    // Garde-fou final de monotonie stricte par rapport au plancher Domoticz éventuel
+    if (domoticzFloorWh > m_perpetualIndexWh) {
+        m_perpetualIndexWh = domoticzFloorWh;
+    }
+
+    outReport.nvsSavedThisCycle = saveToNvs(forceSave);
+    outReport.deltaWhThisCycle  = deltaWh;
+    outReport.perpetualIndexWh  = m_perpetualIndexWh;
+    outReport.needsUserDecision = m_needsDecision;
+    outReport.pollSuccess       = true;
+
+    m_successPollCount++;
+    return true;
+}

@@ -1,0 +1,126 @@
+========================================================================================================================
+ 🔬 AUDIT CYCLE DE VIE DU TIMER SUR : VELO (HW 3.0) — MAC = a3:00:00:00:45:25
+========================================================================================================================
+>>> ▶️ Validation reçue (Bouton BOOT) !
+
+  [BLE] Connexion à VELO (HW 3.0) (a3:00:00:00:45:25)...
+  ✅ Connecté ! Génération matérielle détectée : Hardware 3.0 (sans 0xFFF2) (MTU négocié = 160)
+  ✅ Authentification PIN 0000 réussie !
+
+  --- [ÉTAPE 0] Lecture à froid (après coupure secteur, AVANT tout setDateTime) ---
+    📸 S0 : Boot à froid pur               | Relais=ON  | Act=0x00(INACTIF) | Cible=00/00/2048 00:00:00 (hex:00 00 00 00 00 30) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 30 00 00 00 00 3A FF FF
+
+  --- [ÉTAPE 1] Envoi 1er setDateTime(02/12/2026 12:00:00) -> 0x0900 change-t-il ? ---
+    ✅ setDateTime(02/12/2026 12:00:00) acquitté !
+    📸 S1 : Après 1er setDateTime(12:00:00) | Relais=ON  | Act=0x00(INACTIF) | Cible=00/00/2048 00:00:00 (hex:00 00 00 00 00 30) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 30 00 00 00 00 3A FF FF
+
+  --- [ÉTAPE 2] Armement Timer 15 s : Re-calage 12:00:00 puis setTimerAbs(OFF à 12:00:15) ---
+    ✅ Timer armé (Action = OFF à 12:00:15, soit dans 15 s) ! Chronomètre lancé...
+    📸 S2a : Timer actif à t + 2 s         | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+    📸 S2b : Timer actif à t + 7 s         | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+    📸 S2c : Timer actif à t + 12 s        | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+    👂 [ÉCOUTE PASSIVE PURE de t+12s à t+19s] Aucune commande envoyée, attente de l'échéance à t=15s...
+
+      🔔 [NOTIF SPONTANÉE SUR 0xFFF4 à t = +14.698 s] (8 octets) : 0F 04 03 00 00 04 FF FF
+
+  --- [ÉTAPE 3] Lecture 0x0900 APRÈS expiration naturelle (t + 20 s, SANS aucun stopTimer !) ---
+    📸 S3 : Après expiration naturelle     | Relais=OFF | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+
+  --- [ÉTAPE 4] Envoi explicite de stopTimer() (0x0800 action=0x00) puis lecture 0x0900 ---
+    ✅ stopTimer() acquitté !
+    📸 S4 : Après stopTimer() explicite    | Relais=OFF | Act=0x00(INACTIF) | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 0F 00 0C 02 0C 1A 00 00 00 00 4D FF FF
+
+  --- [ÉTAPE 5] Test d'impact de setDateTime(0x0100) sur la date cible stockée dans 0x0900 ---
+    1) Armement furtif cible 25/12/2026 18:30:45 + stopTimer() pour placer une cible témoin en RAM...
+    📸 S5_avant : Témoin avant setDateTime | Relais=OFF | Act=0x00(INACTIF) | Cible=25/12/2026 18:30:45 (hex:2D 1E 12 19 0C 1A) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 2D 1E 12 19 0C 1A 00 00 00 00 A6 FF FF
+    2) Envoi de setDateTime(02/12/2026 14:20:00)...
+    📸 S5_après : Après setDateTime(0x0100) | Relais=OFF | Act=0x00(INACTIF) | Cible=25/12/2026 18:30:45 (hex:2D 1E 12 19 0C 1A) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 2D 1E 12 19 0C 1A 00 00 00 00 A6 FF FF
+
+  [NETTOYAGE] Remise du relais à ON et déconnexion BLE propre...
+  ✅ Audit de [VELO (HW 3.0)] terminé et déconnecté !
+
+========================================================================================================================
+ 🔬 AUDIT CYCLE DE VIE DU TIMER SUR : THEOULE (HW 2.0) — MAC = 94:a9:a8:1a:37:0c
+========================================================================================================================
+
+>>> ▶️ Validation reçue (Bouton BOOT) !
+
+  [BLE] Connexion à THEOULE (HW 2.0) (94:a9:a8:1a:37:0c)...
+  ✅ Connecté ! Génération matérielle détectée : Hardware 2.0 (0xFFF2 présente) (MTU négocié = 23)
+  ✅ Authentification PIN 0000 réussie !
+
+  --- [ÉTAPE 0] Lecture à froid (après coupure secteur, AVANT tout setDateTime) ---
+    📸 S0 : Boot à froid pur               | Relais=ON  | Act=0x00(INACTIF) | Cible=00/00/2000 00:00:00 (hex:00 00 00 00 00 00) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 00 00 00 00 00 0A FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 41 A0 00 0C (Word0=0x41A0 / 16800 | Word1=0x000C / 12 mA)
+
+  --- [ÉTAPE 1] Envoi 1er setDateTime(02/12/2026 12:00:00) -> 0x0900 change-t-il ? ---
+    ✅ setDateTime(02/12/2026 12:00:00) acquitté !
+    📸 S1 : Après 1er setDateTime(12:00:00) | Relais=ON  | Act=0x00(INACTIF) | Cible=00/00/2000 00:00:00 (hex:00 00 00 00 00 00) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 00 00 00 00 00 0A FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 0C (Word0=0x402C / 16428 | Word1=0x000C / 12 mA)
+
+  --- [ÉTAPE 2] Armement Timer 15 s : Re-calage 12:00:00 puis setTimerAbs(OFF à 12:00:15) ---
+    ✅ Timer armé (Action = OFF à 12:00:15, soit dans 15 s) ! Chronomètre lancé...
+    📸 S2a : Timer actif à t + 2 s         | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 0C (Word0=0x402C / 16428 | Word1=0x000C / 12 mA)
+    📸 S2b : Timer actif à t + 7 s         | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 0C (Word0=0x402C / 16428 | Word1=0x000C / 12 mA)
+    📸 S2c : Timer actif à t + 12 s        | Relais=ON  | Act=0x02(->OFF)   | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 02 0F 00 0C 02 0C 1A 00 00 0F 00 5E FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 0B (Word0=0x402C / 16428 | Word1=0x000B / 11 mA)
+    👂 [ÉCOUTE PASSIVE PURE de t+12s à t+19s] Aucune commande envoyée, attente de l'échéance à t=15s...
+      🔕 Aucune notification spontanée reçue sur 0xFFF4 entre t+12s et t+19s.
+
+  --- [ÉTAPE 3] Lecture 0x0900 APRÈS expiration naturelle (t + 20 s, SANS aucun stopTimer !) ---
+    📸 S3 : Après expiration naturelle     | Relais=OFF | Act=0x00(INACTIF) | Cible=02/12/2026 12:00:15 (hex:0F 00 0C 02 0C 1A) | B11..13=0x00000F (15 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 0F 00 0C 02 0C 1A 00 00 0F 00 5C FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 00 (Word0=0x402C / 16428 | Word1=0x0000 / 0 mA)
+
+  --- [ÉTAPE 4] Envoi explicite de stopTimer() (0x0800 action=0x00) puis lecture 0x0900 ---
+    ✅ stopTimer() acquitté !
+    📸 S4 : Après stopTimer() explicite    | Relais=OFF | Act=0x00(INACTIF) | Cible=00/00/2000 00:00:00 (hex:00 00 00 00 00 00) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 00 00 00 00 00 0A FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 00 (Word0=0x402C / 16428 | Word1=0x0000 / 0 mA)
+
+  --- [ÉTAPE 5] Test d'impact de setDateTime(0x0100) sur la date cible stockée dans 0x0900 ---
+    1) Armement furtif cible 25/12/2026 18:30:45 + stopTimer() pour placer une cible témoin en RAM...
+    📸 S5_avant : Témoin avant setDateTime | Relais=OFF | Act=0x00(INACTIF) | Cible=00/00/2000 00:00:00 (hex:00 00 00 00 00 00) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 00 00 00 00 00 0A FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 00 (Word0=0x402C / 16428 | Word1=0x0000 / 0 mA)
+    2) Envoi de setDateTime(02/12/2026 14:20:00)...
+    📸 S5_après : Après setDateTime(0x0100) | Relais=OFF | Act=0x00(INACTIF) | Cible=00/00/2000 00:00:00 (hex:00 00 00 00 00 00) | B11..13=0x000000 (0 s)
+       └─ Trame brute 0x0900 (18 o) : 0F 0E 09 00 00 00 00 00 00 00 00 00 00 00 00 0A FF FF
+       └─ Trame brute 0xFFF2 ( 4 o) : 40 2C 00 00 (Word0=0x402C / 16428 | Word1=0x0000 / 0 mA)
+
+  [NETTOYAGE] Remise du relais à ON et déconnexion BLE propre...
+  ✅ Audit de [THEOULE (HW 2.0)] terminé et déconnecté !
+
+########################################################################################################################
+ 📊 TABLEAU COMPARATIF FINAL — EXPÉRIENCE 25-1 : VÉLO (HW 3.0) vs THÉOULE (HW 2.0)
+########################################################################################################################
+ Étape                               | VÉLO (HW 3.0 / FW 1.30)                                    | THÉOULE (HW 2.0 / FW 1.24)
+-------------------------------------+------------------------------------------------------------+------------------------------------------------------------
+ S0 : Boot à froid (avant 0x0100)   | Act=00 | 00/00/48 00:00:00 |     0 s (0x000000) | Rel=ON   | Act=00 | 00/00/00 00:00:00 |     0 s (0x000000) | Rel=ON  
+ S1 : Après 1er setDateTime         | Act=00 | 00/00/48 00:00:00 |     0 s (0x000000) | Rel=ON   | Act=00 | 00/00/00 00:00:00 |     0 s (0x000000) | Rel=ON  
+ S2a: Timer 15s actif (t + 2s)       | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON   | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON  
+ S2b: Timer 15s actif (t + 7s)       | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON   | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON  
+ S2c: Timer 15s actif (t + 12s)      | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON   | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=ON  
+ S3 : Après expiration SANS stop    | Act=02 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=OFF  | Act=00 | 02/12/26 12:00:15 |    15 s (0x00000F) | Rel=OFF 
+ S4 : Après stopTimer() explicite   | Act=00 | 02/12/26 12:00:15 |     0 s (0x000000) | Rel=OFF  | Act=00 | 00/00/00 00:00:00 |     0 s (0x000000) | Rel=OFF 
+ S5 : Après 2e setDateTime(0x0100)  | Act=00 | 25/12/26 18:30:45 |     0 s (0x000000) | Rel=OFF  | Act=00 | 00/00/00 00:00:00 |     0 s (0x000000) | Rel=OFF 
+-------------------------------------+------------------------------------------------------------+------------------------------------------------------------
+ Notif spontanée 0xFFF4 à t=15s    | OUI à +14.698s (0F 04 03 00 00 04 FF FF)                  | NON reçue                                                
+ Bascule autonome relais ON -> OFF   | OUI (exécuté par la prise seule)                         | OUI (exécuté par la prise seule)                        
+########################################################################################################################

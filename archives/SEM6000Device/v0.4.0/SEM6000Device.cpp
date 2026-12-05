@@ -816,7 +816,9 @@ bool SEM6000Device::readRawFFF2(uint16_t& word0, uint8_t& currentByte, float& cu
 SEM6000Status SEM6000Device::checkAndFixClockLoss(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint16_t year, bool* outClockLossDetected) {
     if (outClockLossDetected) *outClockLossDetected = false;
 
-    // 1. Hardware 2.0 (caractéristique 0xFFF2 présente) : détection via sentinelle Word0 == 0xFFFF
+    // 1. Hardware 2.0 (caractéristique 0xFFF2 présente) : détection rapide via Word0 == 0xFFFF
+    //    (Note : pour les micro-coupures où 0xFFF2 ne passe pas à 0xFFFF, la Couche 2 ManagedSEM6000
+    //     détecte le reset RTC via la Sonde Temporelle Furtive 0x0800/0x0900 |driftSec| > 3600 s).
     if (hasCharacteristicFFF2()) {
         uint16_t word0 = 0;
         uint8_t b2 = 0;
@@ -825,7 +827,6 @@ SEM6000Status SEM6000Device::checkAndFixClockLoss(uint8_t sec, uint8_t min, uint
         if (readRawFFF2(word0, b2, currentA)) {
             if (word0 == 0xFFFF) {
                 if (outClockLossDetected) *outClockLossDetected = true;
-                Serial.println("[SEM6000][HW2.0] AMNÉSIE HORLOGE DÉTECTÉE SUR FFF2 (0xFFFF) ! AUTO-CORRECTION...");
                 return setDateTime(sec, min, hour, day, month, year);
             }
         }
@@ -833,6 +834,7 @@ SEM6000Status SEM6000Device::checkAndFixClockLoss(uint8_t sec, uint8_t min, uint
     }
 
     // 2. Hardware 3.0 (sans 0xFFF2) : détection en 1 requête GET via la sentinelle RAM de 0x0900 (targetDay==0 && targetMonth==0)
+    //    (sur HW 3.0, stopTimer() préserve targetDay/targetMonth != 0 en RAM tant qu'il n'y a pas de coupure secteur).
     if (isHardwareV3()) {
         if (!m_authorized) return SEM_ERR_AUTH_FAILED;
 
@@ -840,13 +842,11 @@ SEM6000Status SEM6000Device::checkAndFixClockLoss(uint8_t sec, uint8_t min, uint
         SEM6000Status st = getTimerStatus(timerSt);
         if (st != SEM_OK) return st;
 
-        if (timerSt.targetDay == 0 && timerSt.targetMonth == 0) {
+        if (!timerSt.active && timerSt.targetDay == 0 && timerSt.targetMonth == 0) {
             if (outClockLossDetected) *outClockLossDetected = true;
-            Serial.println("[SEM6000][HW3.0] COUPURE SECTEUR DÉTECTÉE SUR 0x0900 (00/00/2048 -> RTC figée au 01/01/2020) ! AUTO-CORRECTION...");
             st = setDateTime(sec, min, hour, day, month, year);
             if (st != SEM_OK) return st;
 
-            // Réarmement furtif de la sentinelle RAM dans 0x0900 (remplace 00 00 30 par day/month/year avec timer INACTIF)
             setTimerAbs(true, 59, 59, 23, day, month, year);
             stopTimer();
         }

@@ -41,25 +41,18 @@ Ce document consigne l'état de l'art des connaissances acquises par rétro-ing�
 * L'accès aux commandes d'état, de télémétrie complète et d'historiques nécessite l'envoi d'un code PIN sur 32 bits (valeur par défaut : `(uint32_t)0x00000000`).
 * **Note C++ :** Toujours typer explicitement le paramètre `(uint32_t)0x00000000` lors de l'appel à `authenticate32()` pour éviter toute ambiguïté de surcharge avec `const uint8_t*`.
 
-### 2.2 Caractéristique `FFF2` (Diagnostic léger & Surcharge sans authentification)
-Accessible en lecture directe (`READ`) **sans aucune authentification préalable**, cette caractéristique retourne une trame brute de **4 octets** (`uint8_t[4]`) d'une cohérence remarquable : les deux mots de 16 bits partagent la **même unité physique (le milliampère, mA)**.
+### 2.2 Caractéristique `FFF2` (`HW 2.0` uniquement — Non retenue en Couche 2)
+Présente uniquement sur `Hardware 2.0` (supprimée sur `Hardware 3.0`), accessible en lecture directe (`READ`) sans authentification préalable, cette caractéristique retourne une trame brute de **4 octets** (`uint8_t[4]`) dont les deux mots de 16 bits sont exprimés en **milliampères (mA)** :
 
-* **Octets `[0..1]` (`uint16_t` Big-Endian) — Courant maximal admissible ($I_{\max}$) / Sentinelle Horloge :**
-  * **En régime nominal :** Représente le seuil de courant de surcharge en **milliampères (mA)**. Ce seuil est recalculé dynamiquement par le microprogramme interne à partir de la puissance limite configurée par l'utilisateur ($P_{\max}$ en Watts, ex. 1234 W) et de la tension secteur instantanée ($U$ en Volts) :
+* **Octets `[0..1]` (`uint16_t` Big-Endian) — Courant maximal admissible ($I_{\max}$) :**
+  * **En régime synchronisé :** Seuil de courant de surcharge en **mA**, recalculé dynamiquement à partir de $P_{\max}$ et de la tension secteur $U$ :
     $$I_{\max}\text{ (mA)} = \frac{P_{\max}\text{ (W)}}{U\text{ (V)}} \times 1000$$
-    *Preuve expérimentale formelle :* Pour $P_{\max} = 1234\text{ W}$ et une tension réseau mesurée de $U = 232\text{ V}$, la valeur brute lue dans `FFF2[0..1]` est très exactement **`0x14C6` = 5318 mA** ($\frac{1234}{232} \times 1000 = 5318,96\text{ mA}$).
-  * **Valeur sentinelle `0xFFFF` :** En cas de coupure secteur récente ($\ge 30\text{ s}$), l'horloge interne (RTC) perd son repère. La prise force temporairement `[0..1]` à **`0xFFFF`** (65535) pour signaler son état d'amnésie jusqu'à la prochaine trame `setDateTime()`.
+    *(Ex. `0x14C6` = $5318\text{ mA}$ pour $P_{\max} = 1234\text{ W}$ sous $232\text{ V}$ ; `0x3F0C` = $16\,140\text{ mA}$ pour $P_{\max} = 3680\text{ W}$ sous $228\text{ V}$).*
+  * **En état amnésique post-coupure (`exp_25_1` & `exp_25_2`) :** Contrairement à une observation isolée (`0xFFFF` dans `exp_04`), une prise `HW 2.0` configurée au nominal $P_{\max} = 3680\text{ W}$ et en amnésie avérée (anneau LED clignotant bleu) retourne de façon reproductible la constante par défaut **`0x41A0` (`16 800 mA`)** et **non `0xFFFF`**.
+* **Octets `[2..3]` (`uint16_t` Big-Endian) — Courant instantané mesuré ($I_{\text{mesuré}}$) en mA.**
 
-* **Octets `[2..3]` (`uint16_t` Big-Endian) — Courant instantané mesuré ($I_{\text{mesuré}}$) :**
-  * Exprimé directement en **milliampères (mA)**.
-  * Strictement identique au courant actif de la télémétrie complète `0x0400` (ex: $0x094C = 2380\text{ mA} = 2,380\text{ A}$ sous charge de 496 W).
-  * L'octet `[3]` pilote également la couleur de l'anneau LED en façade de la prise.
-
-#### Exploitation par la Passerelle (Zero-Cost BLE Monitoring)
-Sans jamais négocier d'authentification ni consommer de bande passante, une lecture passive de 4 octets sur `FFF2` permet :
-1. **La surveillance d'amnésie :** Si `Word0 == 0xFFFF`, déclencher immédiatement la resynchronisation NTP.
-2. **La détection de dépassement / surcharge :** Si `Word1 > Word0` ($I_{\text{mesuré}} > I_{\max}$), la prise est en dépassement de puissance et va disjoncter.
-3. **Une estimation de puissance temps réel :** $P \approx \frac{\text{Word1} \times 230}{1000}\text{ W}$.
+> [!NOTE]
+> **Décision architecturale :** `0xFFF2` étant absente sur `HW 3.0` et sa valeur `0xFFFF` n'étant pas garantie en amnésie sur `HW 2.0`, la Couche 2 (`ManagedSEM6000`) **n'utilise plus `0xFFF2`**, s'appuyant exclusivement sur `0x0400` et `0x1000` communs aux deux générations.
 
 ### 2.3 Télémétrie Instantanée (`0x0400`)
 * Fournit en temps réel : état du relais (`ON/OFF`), puissance active (W), tension (V), intensité (mA) et facteur de puissance.
@@ -107,17 +100,25 @@ Les expérimentations menées sur banc de test réel (`experiments/exp_02` à `e
   3. L'énergie de l'heure qui vient de se fermer est ajoutée au cumul du jour en cours : `dailyWh[29] += hourlyWh[22]`.
   4. Cette même valeur est ajoutée au cumul du mois en cours : `monthlyWh[11] += hourlyWh[22]`.
 
-#### 3. Coupure Secteur, Sentinelle `0xFFFF` & Persistance Flash vs Volatilité RAM
-* **Détection sans authentification (`FFF2`) :** Lors d'une coupure secteur ($\ge 30\text{ s}$), la RTC interne perd l'heure. La prise active immédiatement la sentinelle `Word0 == 0xFFFF` sur la caractéristique `FFF2`.
-* **Nature du stockage interne :**
-  * Les historiques **journaliers (`dailyWh[30]`) et mensuels (`monthlyWh[12]`) sont persistés en mémoire Flash / EEPROM** de la prise avec un horodatage calendaire.
-  * L'historique horaire (`hourlyWh[24]`) réside en **RAM volatile** et est remis à zéro lors d'un redémarrage.
-* **Verrouillage des données en état amnésique :**
-  * Tant que la prise est en état amnésique (`FFF2 == 0xFFFF`), le microprogramme **masque les historiques et renvoie 0 Wh** sur toutes les requêtes pour éviter de servir des index désynchronisés.
-  * **Perte de comptage sous amnésie :** Toute énergie consommée tant que la prise est en état `0xFFFF` est **définitivement perdue** (le firmware suspend l'intégration en Flash tant que l'horloge n'est pas calée). D'où l'impératif absolu pour la passerelle de réinjecter le temps NTP dès la première seconde de détection.
-* **Démasquage automatique après `setDateTime()` :**
-  * Dès réception d'une trame `setDateTime()` valide, `Word0` quitte la valeur `0xFFFF` pour réafficher sa valeur nominale de seuil (ex. `0x14C6` = 5318 mA).
-  * Le firmware recale ses pointeurs calendaires et **l'intégralité des historiques journaliers et mensuels réapparaît immédiatement et intacte**.
+#### 3. Coupure Secteur, Seuil Critique de Micro-Coupure ($\le 400\text{ ms}$), Persistance Flash (`H[0..22]`, `J`, `M`) vs Volatilité RAM (`H[23]`) & État Amnésique (`exp_04`, `exp_05`, `exp_22`, `exp_24`, `exp_25_2`, `exp_25_3`, `exp_25_5`)
+* **Seuil critique de micro-coupure secteur & Absence de réserve capacitive (`exp_25_5`) :**
+  * Un balayage automatisé de coupures calibrées ($5000\text{ ms} \rightarrow 300\text{ ms}$ de consigne, soit $\Delta t_{\text{réel}} = 5100\text{ ms} \rightarrow 400\text{ ms}$ mesuré entre acquittements BLE `OFF` et `ON`), à vide ($0\text{ W}$) comme sous charge ($5,5\text{ W}$), démontre qu'**une micro-coupure secteur de $\le 400\text{ ms}$ suffit dans 100 % des cas à faire perdre l'horloge RTC d'une prise `HW 2.0`** (retour immédiat au `01/01/2000 00:00:00`). Il n'existe aucun maintien capacitif de plusieurs secondes : la moindre micro-coupure réseau impose donc un `setDateTime()` systématique par la passerelle.
+* **Réinitialisation de la RTC au `01/01/2000 00:00:00` (`exp_25_2`) :**
+  * Lors d'une coupure secteur vidant les condensateurs internes, l'anneau LED clignote en **bleu** au retour secteur et la RTC interne démarre au **`01/01/2000 00:00:00`** sur **`HW 2.0` comme sur `HW 3.0`** (démontré sans ambiguïté de modulo 24 bits en armant un timer cible au `02/01/2000 00:00:00` : $\Delta t = 86\,373\text{ s}$ sur `HW 2.0` dont les secondes s'écoulent, et $\Delta t = 86\,400\text{ s}$ sur `HW 3.0`).
+* **Calendrier Grégorien Interne & Ignorance Totale du DST (`exp_25_3`) :**
+  * Les deux générations (`HW 2.0` et `HW 3.0`) implémentent un calendrier grégorien matériel complet incluant les **mois de 31 jours** (`31/01 -> 01/02`) et les **années bissextiles** (`28/02/2024 -> 29/02/2024 -> 01/03/2024` vs `28/02/2026 -> 01/03/2026`).
+  * En revanche, la RTC **ignore totalement les changements d'heure saisonniers (DST été/hiver)** : au passage du dimanche `29/03/2026 01:59:59`, elle avance linéairement à `02:00:00` ; au passage du dimanche `25/10/2026 02:59:59`, elle avance linéairement à `03:00:00`.
+* **Vraie frontière Flash vs RAM dans les historiques (`exp_22` & `exp_24`) :**
+  * **Persistés en mémoire Flash non volatile** (sur `HW 2.0` comme sur `HW 3.0`) :
+    * Les **23 heures révolues `hourlyWh[0..22]`** (scellées en Flash à chaque franchissement d'heure pile `HH:00:00`),
+    * Les **30 jours `dailyWh[0..29]`**,
+    * Les **12 mois `monthlyWh[0..11]`**,
+    * Et sur `HW 3.0`, l'accumulateur global **`totalKwhWh`** (`0x0400[14..17]`).
+  * **En RAM volatile uniquement :** Seul l'accumulateur de **l'heure en cours non révolue `hourlyWh[23]`** (et tout timer actif `0x0800`) réside en RAM et retombe à `0 Wh` lors d'une coupure secteur.
+* **Comportement en état amnésique avant `setDateTime()` (`exp_25_2`) :**
+  * **Gel du comptage :** Tant que la prise n'a pas reçu `setDateTime()`, **aucun Wh consommé n'est intégré** (perte sèche tant que l'amnésie dure).
+  * **Masquage sur `HW 2.0` :** Les trois requêtes `0x0A00` (24h), `0x0B00` (30j) et `0x0C00` (12m) renvoient **100 % d'octets à `0x00`** tant que `setDateTime()` n'a pas été reçu, puis **restituent immédiatement l'intégralité des données Flash (`H[0..22]`, `J`, `M`)** dès réception de `setDateTime()`.
+  * **Non-masquage des périodes révolues sur `HW 3.0` :** Sur `HW 3.0`, `0x0B00` (jours passés) et `0x0C00` (mois passés) restent lisibles même pendant que l'anneau clignote bleu ; seuls `H[23]` (effacé en RAM) et le cumul du jour/mois courant (`J[29]`, `M[11]` rattachés à l'an 2000) valent `0` jusqu'à `setDateTime()`.
 
 #### 4. Disjonction par Surcharge vs Coupure Secteur (`exp_06`)
 * **Comportement de `Word0` :** En cas de disjonction par dépassement de seuil ($I_{\text{mesuré}} > I_{\max}$), **`Word0` ne passe PAS à `0xFFFF`** mais reste figé à sa valeur nominale $I_{\max}$ (ex. `5318 mA`). L'alimentation 3.3V interne du microcontrôleur reste active : la RTC ne perd jamais l'heure.
@@ -163,18 +164,20 @@ Les expérimentations menées sur banc de test réel (`experiments/exp_02` à `e
 * **Notification de réponse aux commandes 3 octets (`CMD_SET_3B`) :**
   Pour les commandes `0x0F00` comportant une sous-commande (`0x01` période HC, `0x04` prix, `0x05` LED), la notification de réponse retournée sur `0xFFF4` est `0F 05 0F 00 [SubCmd] [Status] [Checksum] FF FF`. L'octet de statut d'exécution (`0x00` = Succès) réside à l'index 5 (`m_rxBuffer[5]`), l'index 4 contenant l'écho de la sous-commande.
 
-#### 9. Cinématique du Timer, Codage 24 bits en Secondes de `presetSeconds` & Sentinelle RAM Post-Coupure (`0x0900`, `exp_11`, `exp_20`, `exp_21`, `exp_22`)
-* **Codage universel des octets `[B11..B13]` (Entier 24 bits Big-Endian en SECONDES) :**
-  Contrairement à une hypothèse initiale issue d'un test sur 60 secondes (`[0x00, 0x00, 0x3C]`), les octets 11 à 13 (`m_rxBuffer[11..13]`) de la trame `0x0900` (`getTimerStatus`) ne sont **pas** codés en `[Heures, Minutes, Secondes]`, mais forment sur **`HW 2.0` comme sur `HW 3.0`** un **entier non signé 24 bits Big-Endian exprimé directement en SECONDES** ($0 \le \Delta t < 2^{24} = 16\,777\,216\text{ s} \approx 194,18\text{ jours}$) :
+#### 9. Cycle de Vie Complet du Timer (`0x0800` / `0x0900`), Notification `0x0300` & Interaction `0x0100` (`exp_11`, `exp_20` à `exp_22`, `exp_25_1`, `exp_25_2`)
+* **Codage universel et STATIQUE des octets `[B11..B13]` (Entier 24 bits Big-Endian en SECONDES) :**
+  Les octets 11 à 13 (`m_rxBuffer[11..13]`) de `0x0900` (`getTimerStatus`) forment sur **`HW 2.0` comme sur `HW 3.0`** un **entier non signé 24 bits Big-Endian en SECONDES** ($0 \le \Delta t < 2^{24} = 16\,777\,216\text{ s} \approx 194,18\text{ jours}$) :
   $$\texttt{presetSeconds} = (\texttt{m\_rxBuffer[11]} \ll 16) \mid (\texttt{m\_rxBuffer[12]} \ll 8) \mid \texttt{m\_rxBuffer[13]}$$
-  * *Preuves expérimentales :* `0x00003C` = $60\text{ s}$ (`exp_11`), `0x000E0E` = $3\,598\text{ s}$ (`exp_15`), `0x007E90` = $32\,400\text{ s} = 9\text{h}00\text{m}00\text{s}$ et `0x008CA0` = $36\,000\text{ s} = 10\text{h}00\text{m}00\text{s}$ (`exp_20`), `0x02A2FF` = $172\,799\text{ s} = 48\text{h} - 1\text{s}$ (`exp_22`).
-* **Différence de comportement `HW 2.0` vs `HW 3.0` sur `[B11..B13]` :**
-  * **Sur `Hardware 2.0 / FW 1.24` :** Valeur **statique** égale à la durée initiale $\Delta t = T_{\text{cible}} - T_{\text{interne}}$ calculée au moment de l'envoi de `setTimerAbs` (`0x0800`).
-  * **Sur `Hardware 3.0 / FW 1.30` :** Tant que le timer est actif (`m_rxBuffer[4] != 0x00`), la prise retourne l'écart $\Delta t = (T_{\text{cible}} - T_{\text{interne}}) \pmod{2^{24}}$ à la seconde près. Dès que le timer est désarmé (`stopTimer()`, `m_rxBuffer[4] == 0x00`), `[B11..B13]` retombe à `0x000000` tandis que les octets `[B5..B10]` conservent en RAM l'écho de la dernière date cible programmée (`sec, min, hour, day, month, year`).
-* **Bascule à l'échéance et fin de vie du Timer :**
-  * Dès que $T_{\text{courant}} = T_{\text{cible}}$, le relais matériel commute immédiatement vers l'action programmée (ex: `ON`), et l'octet d'action `m_rxBuffer[4]` repasse à **`0x00` (INACTIF)**.
-  * **Volatilité en RAM :** Contrairement aux plannings (`0x1400`) et au mode aléatoire (`0x1600`) stockés en Flash, un Timer unitaire actif (`0x0800`) réside uniquement en **RAM volatile** et est effacé lors d'une coupure secteur (`exp_22`).
-  * **Signature RAM de coupure secteur sur `HW 3.0` (`00 00 00 00 00 30`) :** Au démarrage à froid après une coupure secteur, avant tout armement de timer, les octets `[B5..B10]` de `0x0900` valent invariablement **`00 00 00 00 00 30`** (`targetDay == 0x00`, `targetMonth == 0x00`, `targetYear == 0x30`), offrant un détecteur de coupure secteur en 1 seule requête `GET` sur `HW 3.0` (cf. Section 2.8 §6).
+  * **Valeur statique sur les deux générations (`exp_25_1`) :** Pendant que le décompte s'effectue, les lectures successives de `0x0900` ($t+2\text{ s}, t+7\text{ s}, t+12\text{ s}$) retournent **la durée initiale figée** calculée par la prise à l'instant exact de la réception de `setTimerAbs` (`0x0800`) : $\Delta t = (T_{\text{cible}} - T_{\text{interne}}) \pmod{2^{24}}$.
+* **Comportement à l'expiration naturelle du Timer (sans `stopTimer()`, `exp_25_1`) :**
+  * Dès que $T_{\text{interne}} = T_{\text{cible}}$, les deux générations commutent de manière **100 % autonome** le relais matériel vers l'action programmée.
+  * **Sur `Hardware 2.0` :** Aucune notification spontanée n'est émise sur `0xFFF4` ; dans `0x0900`, l'octet d'action `m_rxBuffer[4]` repasse automatiquement à **`0x00` (INACTIF)** tandis que la cible `[B5..B10]` et `presetSeconds` restent présents jusqu'au prochain `stopTimer()`.
+  * **Sur `Hardware 3.0` :** La prise émet **spontanément** à l'échéance la notification de bascule relais **`0F 04 03 00 00 04 FF FF` (`0x0300`)** sur `0xFFF4` (identique à un appui sur le bouton physique), **MAIS laisse `m_rxBuffer[4]` non nul (`0x01` ou `0x02`)** dans `0x0900` après expiration ! Sur `HW 3.0`, un timer n'est donc réellement en attente d'exécution future que si `action != 0x00` **et** que sa date cible `[B5..B10]` est postérieure à $T_{\text{interne}}$.
+* **Effet de `stopTimer()` (`0x0800` avec `action = 0x00`) et de `setDateTime()` (`0x0100`) (`exp_25_1`) :**
+  * **Sur `Hardware 2.0` :** `stopTimer()` remet tous les octets `[B4..B13]` à `0x00` (`00/00/2000`, `0 s`).
+  * **Sur `Hardware 3.0` :** `stopTimer()` remet `action` (`[B4]`) et `presetSeconds` (`[B11..B13]`) à `0`, mais **préserve la date cible `[B5..B10]` en RAM** (alors qu'un boot à froid post-coupure affiche invariablement `00 00 00 00 00 30`, soit `00/00/2048`).
+  * **Indépendance vis-à-vis de `setDateTime` (`0x0100`) :** L'envoi de `0x0100` ne modifie **jamais** le contenu RAM de `0x0900` (ni au boot à froid, ni lorsqu'une date cible y est stockée).
+  * **Effet de bord de `0x0800` sur `HW 3.0` (`exp_24`) :** Chaque écriture `0x0800` (`setTimerAbs` / `stopTimer`) sur `HW 3.0` réinitialise le prédiviseur de sous-seconde de la RTC (perte moyenne de $-0,5\text{ s}$ par cycle si appelée en boucle sans recalage `setDateTime`).
 
 #### 10. Invariance des Octets 13-14 de Télémétrie (`0x0400`) & Surveillance Tactique de Surcharge par `FFF2` (`exp_12`)
 * **Protocole expérimental formel (`exp_12`) :**
@@ -201,28 +204,28 @@ Les expérimentations menées sur banc de test réel (`experiments/exp_02` à `e
   * **Surveillance continue à coût zéro :** La passerelle peut scruter `FFF2` à haute fréquence sans verrouiller le protocole.
   * **Prévention et délestage préventif :** La comparaison temps réel $I_{\text{mesuré}} \ge I_{\max}$ (ou un seuil d'alerte, ex: $90\%$ de $I_{\max}$) permet à la passerelle de remonter une alerte proactive à Domoticz ou d'ordonner le délestage d'une charge secondaire sur une autre prise du parc **avant** l'ouverture irréversible du relais par la prise.
 
-#### 11. Périmètres d'Action des Commandes de Réinitialisation : Reset Conso vs Factory Reset (`exp_13`)
-L'expérimentation différentielle exhaustive menée sur banc réel (`exp_13`) a permis de cartographier avec une certitude absolue les effets des deux commandes de remise à zéro du protocole :
+#### 11. Périmètres d'Action des Mécanismes de Réinitialisation (`0x0F0002`, `0x0F0000`, Bouton ~10 s) & Verrouillage PIN 32 bits (`exp_13`, `exp_25_6`)
+Les expérimentations différentielles sur `HW 2.0` (`exp_13`) et `HW 3.0` (`exp_25_6`) ont cartographié avec certitude l'effet exact des trois modes de remise à zéro :
 
-* **Reset des Données de Consommation (`resetConsumptionData` / `0x0F0002`) — Purge Sélective :**
-  * **Périmètre d'effacement :** Réinitialise exclusivement et intégralement à zéro les trois registres d'historiques d'énergie :
-    * `hourlyWh[24]` $\rightarrow$ $0\text{ Wh}$ sur les 24 slots.
-    * `dailyWh[30]` $\rightarrow$ $0\text{ Wh}$ sur les 30 jours (cumuls et ratios HC remis à zéro).
-    * `monthlyWh[12]` $\rightarrow$ $0\text{ Wh}$ sur les 12 mois.
-  * **Préservation garantie :** Ne modifie absolument rien d'autre. Le nom GATT, le mot de passe PIN, le seuil de coupure $P_{\max}$, les tarifs HP/HC, les créneaux horaires HC, les programmations (Schedulers), l'anneau LED et le mode aléatoire restent **100 % intacts**.
-  * **Cas d'usage :** Idéal pour remettre à zéro le sous-comptage d'un appareil sans devoir réappairer ni reconfigurer la prise.
+* **Reset des Données de Consommation (`resetConsumptionData` / `0x0F0002`) — Purge Énergétique Totale :**
+  * **Périmètre d'effacement :** Réinitialise intégralement à **`0 Wh`** :
+    * `hourlyWh[24]`, `dailyWh[30]` (cumuls et ratios HC) et `monthlyWh[12]` sur les deux générations,
+    * **ET sur `Hardware 3.0`, remet également l'accumulateur Flash `totalKwhWh` (`0x0400[14..17]`) à `0 Wh` (`exp_25_6` : `34 378 Wh -> 0 Wh`) !** `totalKwhWh` n'est donc **pas** un odomètre inviolable : un simple « Effacer les données » depuis l'application mobile suffit à l'annuler.
+  * **Préservation garantie :** Ne modifie ni l'horloge `RTC` (qui reste synchronisée), ni le code `PIN`, ni le nom GATT, ni $P_{\max}$, ni les tarifs HP/HC, ni les créneaux HC, ni les plannings, ni l'anneau LED, ni le mode aléatoire.
 
-* **Reset d'Usine Global (`factoryReset` / `0x0F0000`) — Restauration Complète :**
-  * **Restauration de la configuration d'usine par défaut :**
+* **Reset d'Usine Global — Logiciel (`factoryReset` / `0x0F0000`) OU Matériel (Appui long ~10 s sur le bouton physique du relais) (`exp_13`, `exp_25_6`) :**
+  * L'appui maintenu **~10 secondes** sur le bouton physique de la prise déclenche **exactement la même restauration d'usine intégrale** que la commande logicielle `0x0F0000` :
+    * **Code PIN :** Réinitialisé au code d'usine **`0000` (`(uint32_t)0x00000000`)** — y compris lorsque la prise était verrouillée par un **PIN binaire 32 bits** (`0xA5C3F17E`). C'est la procédure universelle de reprise de contrôle physique en cas de perte du PIN.
+    * **Horloge RTC :** Réinitialisée en état amnésique au **`01/01/2000 00:00:00`**.
     * **Nom GATT :** Rétabli au nom usine constructeur (`'Voltcraft'`).
     * **Relais :** Bascule immédiatement à **`ON`** (fermé par défaut à la livraison).
     * **Seuil de Surcharge :** Rétabli au standard physique maximal de **`3680 W`** (16 A sous 230 V).
-    * **Tarifs :** Tarif Normal $\rightarrow$ **`200 centimes/kWh`** ($2,00\text{ €/kWh}$), Tarif Réduit $\rightarrow$ **`100 centimes/kWh`** ($1,00\text{ €/kWh}$).
-    * **Créneau HC :** Désactivé (`NON`, $00\text{h}00 \rightarrow 00\text{h}00$).
-    * **Anneau LED :** Réactivé (`0x01`).
-    * **Schedulers :** Table entièrement purgée (**`0 programmation`**).
-    * **Historiques :** Tous effacés à $0\text{ Wh}$.
-    * **Code PIN :** Réinitialisé au code d'usine `0000` (`(uint32_t)0x00000000`).
+    * **Tarifs :** Tarif Normal $\rightarrow$ **`200 centimes/kWh`** ; Tarif Réduit $\rightarrow$ **`100 centimes/kWh`** sur `HW 2.0` et **`255` (`0xFF`)** sur `HW 3.0`.
+    * **Créneau HC, Anneau LED & Plannings :** Créneau HC désactivé, anneau LED réactivé (`0x01`), table des plannings purgée (`0 programmation`).
+    * **Compteurs & Historiques :** `totalKwhWh` (`HW 3.0`) et tous les historiques (`24h`, `30j`, `12m`) remis à **`0 Wh`**.
+
+* **Forteresse d'Exclusivité par PIN Binaire 32 bits (`authenticate32` / `changePin32`, `exp_25_6`) :**
+  * L'affectation d'un code PIN binaire hors chiffres décimaux `0..9` (ex. `0xA5C3F17E`) verrouille la prise dans l'application mobile officielle (affichage en rouge avec icône **cadenas rouge 🔒** et désactivation du bouton ON/OFF global). Comme `0x1700` précède systématiquement `0x0100` à la connexion mobile, aucun smartphone tiers ne peut ni basculer le relais, ni effacer `totalKwhWh`, ni injecter un `setDateTime()` parasite soumis au DST.
 
 #### 12. Architecture Bi-Génération des Plannings (`0x1300` / `0x1400`) & du Mode Aléatoire (`0x1500` / `0x1600`) (`exp_23`)
 Le stress-test comparatif des plannings (création de 13 schedulers $\rightarrow$ 12 acceptés et 13ᵉ rejeté, modification en place de 2 slots, lecture multi-pages et purge complète) et du mode aléatoire sur *Théoule* (`HW 2.0 / FW 1.24`) et *Vélo* (`HW 3.0 / FW 1.30`) a établi les règles exactes suivantes :
@@ -247,6 +250,9 @@ Le stress-test comparatif des plannings (création de 13 schedulers $\rightarrow
 * **Mode Aléatoire (`0x1500` / `0x1600`) :**
   * Format de requête et de réponse (15 octets, `CS_Valid = OUI`) **100 % identique** entre `HW 2.0` et `HW 3.0`.
   * Valeur d'usine au repos (`active = 0x00`) : `00:00 -> 00:00 (mask = 0x00)` sur `HW 2.0`, contre `20:00 -> 08:00 (mask = 0xFF)` préconfiguré par défaut sur `HW 3.0`.
+* **Opcodes additionnels observés via trace nRF Connect de l'application officielle (`02/12/2026`) :**
+  * **`0x0600` (SET — Activation/Désactivation de la protection contre les surcharges) :** Acquittement standard `0F 04 06 00 [Status=0x00] 07 FF FF`.
+  * **`0x0700` (GET — Statut firmware / OTA sur la page Paramètres) :** Réponse atypique de 9 octets `0F 08 07 00 01 00 08 FF FF` (`Byte[1]=0x08` et checksum non standard). **Règle de sécurité stricte :** ne jamais émettre de variante d'écriture sur `0x07xx`.
 
 ---
 
@@ -288,6 +294,18 @@ Bien que le microprogramme du SEM6000 ne dispose d'aucune commande native de lec
 * **Gouvernance d'architecture :**
   Cette mécanique d'auscultation requiert l'enchaînement de plusieurs commandes BLE et une comparaison avec le temps réseau NTP. Elle est **exclusivement implémentée dans la Couche 2 (`ManagedSEM6000`)**, préservant ainsi la Couche 1 (`SEM6000Device`) comme un pilote GATT bas niveau pur et autonome.
 
+> [!WARNING]
+> **Règle 5 (Point d'Attention Critique) : Multiplicité des Référentiels Temporels (`SEM6000` vs `ESP32` vs `MQTT` vs `Domoticz` vs `Smartphone`)**
+> Dans l'écosystème complet de la passerelle, **cinq horloges indépendantes** coexistent et ne doivent **jamais** être confondues sous peine de décisions algorithmiques erronées (doubles rotations, sauts de bascule ou corruption d'index) :
+> 1. **$T_{\text{SEM6000}}$ (Horloge RTC interne propre à chaque prise)** : C'est **elle seule** qui déclenche matériellement les rotations d'historiques à `XX:59:59 -> (XX+1):00:00`, les bascules journalières à `23:59:59 -> 00:00:00`, l'imputation tarifaire Heures Creuses/Pleines (`0x0F0001`), les plannings (`0x1300`) et le timer (`0x0800`). Tant qu'elle n'a pas été mesurée par la Sonde Temporelle Furtive ($T_{\text{SEM6000}} = T_{\text{ESP32}} + \text{Dérive}$), elle peut diverger de plusieurs secondes, minutes ou années (`01/01/2020`) par rapport à l'ESP32.
+> 2. **$T_{\text{ESP32}}$ (Horloge système de la passerelle ESP32-S3, synchronisée par NTP en `UTC+1` fixe permanent sans DST)** : Référentiel maître monotone utilisé pour piloter l'ordonnanceur et recaler les prises.
+> 3. **$T_{\text{MQTT}}$ (Temporisation de transport / Broker MQTT / Files de messages)** : Introduit une latence asynchrone entre l'instant physique de la mesure sur la prise et la livraison du message au consommateur.
+> 4. **$T_{\text{Domoticz}}$ (Horloge du serveur Raspberry Pi 4 / Base SQLite Domoticz)** : Soumise au fuseau local civil (`Europe/Paris` avec bascules d'heure d'été/hiver DST en mars et octobre), utilisée par Domoticz pour horodater ses réceptions et construire ses propres graphes horaires/journaliers.
+> 5. **$T_{\text{Smartphone}}$ (Horloge locale du téléphone exécutant l'application Voltcraft)** : Soumise au DST civil ; toute connexion de l'application mobile officielle écrase silencieusement $T_{\text{SEM6000}}$ avec l'heure locale du téléphone.
+>
+> **Corollaire impératif pour tout recalage d'horloge (`ManagedSEM6000`) :**
+> Dès qu'une dérive $|\text{Dérive}| \ge 3\text{ s}$ est détectée, le recalage immédiat (`setDateTime`) fait sauter la prise de son heure interne actuelle **$T_{\text{SEM6000}}$ (état de départ)** vers **$T_{\text{ESP32}}$ (état d'arrivée)**. Pour éviter toute collision avec la zone critique d'heure pile (`59:59 -> 00:00`), la condition de sécurité **`01 <= tm_min <= 58`** (exclusion des minutes `59` et `00`) doit obligatoirement être vérifiée sur **l'horloge interne actuelle du SEM6000 ($T_{\text{SEM6000}}$)** **ET** sur **l'horloge cible de l'ESP32 ($T_{\text{ESP32}}$)**. Si l'une des deux horloges se trouve en minute `59` ou `00`, le recalage est différé au cycle suivant (`m_pendingClockResync`).
+
 ---
 
 ### 2.7 Taxonomie des Commandes SET/GET & Cartographie des Octets de Statut dans les Notifications
@@ -305,11 +323,13 @@ Toutes les positions ci-dessous sont exprimées en **index 0 (C-style)** dans le
 
 #### Les 3 Familles Universelles de Notifications de Réponses
 
-1. **Famille PIN (`0x1700`) — Statut en Position 4 :**
-   * Format : `0F 06 17 00 [STATUT] [ECHO_SOUS_CMD] 00 [Checksum] FF FF`
-   * **`m_rxBuffer[4]` = STATUT D'EXÉCUTION** (`0x00` = Succès, `0x01` = Échec).
-   * `m_rxBuffer[5]` = Écho de l'opération demandée (`0x00` = auth, `0x01` = changePin, `0x02` = resetPin).
-   * ⚠️ **Garde-fou absolu :** Ne **jamais** chercher le statut en position 5 pour le PIN ! Si l'on vérifiait la position 5, `changePin` (`0x01`) et `resetPinToDefault` (`0x02`) seraient systématiquement rejetées avec une fausse erreur alors que la prise a réussi l'opération.
+1. **Famille PIN (`0x1700`) — Statut en Position 4 (10 octets sur `HW 2.0` et `HW 3.0`) :**
+   * Format : `0F 06 17 00 [STATUT] [OCTET_5] 00 [Checksum] FF FF`
+   * **`m_rxBuffer[4]` = STATUT D'EXÉCUTION** (`0x00` = Succès, `0x01` = Échec) sur les deux générations.
+   * **Polymorphisme de `m_rxBuffer[5]` (`exp_25_6` / `SEM6000Device v0.4.1`) :**
+     * Sur **`HW 2.0`** : `m_rxBuffer[5]` renvoie l'écho de la sous-commande (`0x00` = auth, `0x01` = changePin, `0x02` = resetPin).
+     * Sur **`HW 3.0`** : **`m_rxBuffer[5]` reste toujours à `0x00`** quelle que soit la sous-commande (`0F 06 17 00 00 00 00 18 FF FF`).
+   * ⚠️ **Garde-fou absolu :** Ne **jamais** exiger `m_rxBuffer[5] == subCmd` sur `HW 3.0` (ni chercher le statut en position 5), sous peine de rejeter avec un faux négatif un `changePin32` ou `resetPinToDefault` pourtant exécuté avec succès par la prise !
 
 2. **Famille Commandes 3 octets (`0x0F00` — LED, Prix, Période HC, Reset Conso, Factory Reset) — Statut en Position 5 :**
    * Format : `0F 05 0F 00 [SOUS_CMD] [STATUT] [Checksum] FF FF`
@@ -326,9 +346,9 @@ Toutes les positions ci-dessous sont exprimées en **index 0 (C-style)** dans le
 
 | Méthode C++ (`SEM6000Device`) | Opcode émis | Nature | Index Statut | Contenu Index 4 | Contenu Index 5 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| `authenticate` / `authenticate32` | `0x1700` (`sub 00`) | **SET** | **4** | **Statut (`0x00` = OK)** | Écho sous-cmd (`0x00`) |
-| `changePin` / `changePin32` | `0x1700` (`sub 01`) | **SET** | **4** | **Statut (`0x00` = OK)** | Écho sous-cmd (`0x01`) |
-| `resetPinToDefault` | `0x1700` (`sub 02`) | **SET** | **4** | **Statut (`0x00` = OK)** | Écho sous-cmd (`0x02`) |
+| `authenticate` / `authenticate32` | `0x1700` (`sub 00`) | **SET** | **4** | **Statut (`0x00` = OK)** | `0x00` (`HW 2.0` & `HW 3.0`) |
+| `changePin` / `changePin32` | `0x1700` (`sub 01`) | **SET** | **4** | **Statut (`0x00` = OK)** | `0x01` (`HW 2.0`) / `0x00` (`HW 3.0`) |
+| `resetPinToDefault` | `0x1700` (`sub 02`) | **SET** | **4** | **Statut (`0x00` = OK)** | `0x02` (`HW 2.0`) / `0x00` (`HW 3.0`) |
 | `setDateTime` | `0x0100` | **SET** | **4** | **Statut (`0x00` = OK)** | Checksum |
 | `requestSettings` | `0x1000` | **GET** | - | Données de configuration | Données de configuration |
 | `setLedRing` | `0x0F0005` | **SET** | **5** | Écho sous-cmd (`0x05`) | **Statut (`0x00` = OK)** |
@@ -472,23 +492,24 @@ L'expérience de coupure secteur complète avec charge active avant coupure, à 
 | **Caractéristiques du service `0xFFF0`** | `0xFFF1`, **`0xFFF2`**, `0xFFF3`, `0xFFF4`, `0xFFF5`, `0xFFF6` | `0xFFF1`, `0xFFF3`, `0xFFF4` (**`0xFFF2`, `0xFFF5`, `0xFFF6` absentes**) |
 | **Identification `0xFFF1` (`[11..15]`)** | `01 18 02 00 13` (`FW 1.24`, `HW 2.0`) | `01 1E 03 00 0C` (`FW 1.30`, `HW 3.0`) |
 | **Numéro de série `0x1100`** | Supporté (25 octets, 16 caractères ASCII) | **Supprimé** (aucune notification) |
-| **Réponse `requestSettings` (`0x1000`)** | **18 octets** (`0F 0E 10 00 ... CS FF FF`) | **20 octets** avec padding `00 00` (`0F 0E 10 00 ... CS FF FF 00 00`) |
+| **Réponse `requestSettings` (`0x1000`)** | **18 octets** (`0F 0E 10 00 ... CS FF FF`), tarifs usine `200/100 c` | **20 octets** avec padding `00 00` (`0F 0E 10 00 ... CS FF FF 00 00`), tarifs usine `200/255 c` |
+| **Acquittement `0x1700` (`PIN`, 10 o)** | `0F 06 17 00 [Status] [SubCmd] 00 [CS] FF FF` (`RX[5]` = `00/01/02`) | `0F 06 17 00 [Status] 00 00 [CS] FF FF` (**`RX[5]` reste toujours à `0x00`**) |
 | **Acquittement `CMD_SET_3B` (`0x0F00`)** | **9 octets** : `0F 05 0F 00 [SubCmd] [Status] [CS] FF FF` (**Statut index 5**) | **8 octets** : `0F 04 0F 00 [Status] [CS] FF FF` (**Statut index 4**) |
-| **Durée Timer `0x0900[11..13]`** | Entier **24 bits Big-Endian en secondes** (statique après SET) | Entier **24 bits Big-Endian en secondes** ($\Delta t$ recalculé si actif, `0` si inactif) |
+| **Durée Timer `0x0900[11..13]` (`exp_25_1`)** | Entier **24 bits Big-Endian en secondes** (**statique** après SET, `Act=00` à l'expiration) | Entier **24 bits Big-Endian en secondes** (**statique** après SET, notif `0x0300` à l'expiration, `Act` reste non nul) |
 | **Lecture Plannings (`0x1400`)** | **Paginée en 3 pages $\times$ 56 o** (4 slots max/page, `CS_Valid = OUI`) | **Non paginée : 1 trame monolithique de 152 o** dès Page 0 (12 slots, `CS_Valid = OUI`) |
 | **Allocation `SlotId` Plannings (`0x1300`)** | **`12..1` (LIFO décroissant)**, calcule un `SortKey` non nul, conserve la date en hebdo | **`0..11` (FIFO croissant)**, `SortKey = 0`, force la date à `00/00/00` en hebdo |
 | **Acquittement `0x1300` (`setScheduler`)** | **10 octets** (`0F 06 13 00 [Status] 00 00 [CS] FF FF`) | **8 octets** (`0F 04 13 00 [Status] [CS] FF FF`) **+ notif spontanée `0x1400` ~1 ms après** |
 | **Mode Aléatoire (`0x1500` / `0x1600`)** | 15 octets (`CS_Valid = OUI`), défaut usine `00:00->00:00 (mask=0x00)` | 15 octets (`CS_Valid = OUI`), défaut usine `20:00->08:00 (mask=0xFF)` |
 | **Octets `[12..13]` de `0x0400`** | Toujours `0x0000` | Toujours `0x0100` |
-| **Compteur `totalKwhWh` (`0x0400[14..17]`)** | Inactif (`0 Wh` permanent) | **Actif en Flash**, mis à jour **1 fois/heure à `HH:00:00`** (`+= H_fermée`) |
-| **Mise à jour de `H[23]` (`0x0A00`)** | Temps réel à chaque `+1 Wh` (en RAM) | Temps réel à chaque `+1 Wh` (en RAM) |
+| **Compteur `totalKwhWh` (`0x0400[14..17]`)** | Inactif (`0 Wh` permanent) | **Actif en Flash**, mis à jour **1 fois/heure à `HH:00:00`** (`+= H_fermée`), **remis à `0` par `0x0F0002`, `0x0F0000` et bouton 10 s** (`exp_25_6`) |
+| **Stockage `H[0..22]` vs `H[23]` (`0x0A00`)** | **`H[0..22]` en Flash** (heures closes) ; **`H[23]` en RAM** (`+1 Wh` temps réel) | **`H[0..22]` en Flash** (heures closes) ; **`H[23]` en RAM** (`+1 Wh` temps réel) |
 | **Mise à jour de `J[29]` & `M[11]`** | **À l'heure pile (`HH:00:00`)** uniquement | **Temps réel à chaque `+1 Wh`** ($J[29]$ et $M[11]$ incluent déjà $H[23]$) |
+| **Calendrier & DST (`exp_25_3`)** | Grégorien complet (31j + bissextile OK), **ignore totalement le DST été/hiver** | Grégorien complet (31j + bissextile OK), **ignore totalement le DST été/hiver** |
 | **Checksum `0x0A00` (24h, 55 o)** | Standard `(1 + sum(buf[2..51])) & 0xFF` sur les 24 slots | **Anomalie `FW 1.30`** : omet les premiers slots à gauche (`Slot[00..04]`) |
 | **Checksum `0x0B00` (30j, 127 o)** | Standard `(1 + sum(buf[2..123])) & 0xFF` | Standard vérifiée sur `[26..29]` (à confirmer sur `[00..25]`) |
 | **Checksum `0x0C00` (12m, 55 o)** | Standard `(1 + sum(buf[2..51])) & 0xFF` | **Anomalie `FW 1.30`** : inclut un biais interne lié à la date RTC |
-| **État RTC après coupure secteur** | Amnésique (`Word0 == 0xFFFF` sur `0xFFF2`), comptage bloqué | Figée au **`01/01/2020 00:00:00`**, comptage `H[23]` et `totalKwhWh` bloqué |
-| **Détection rapide de coupure secteur** | Lecture `0xFFF2` sans auth : **`Word0 == 0xFFFF`** | Lecture `0x0900` (`getTimerStatus`) : **`targetDay == 0 && targetMonth == 0` (`00 00 30`)** |
-| **Impact coupure secteur sur les Wh** | `H[23]` perdu (RAM) ; `J` et `M` (Flash) masqués à `0` jusqu'à `setDateTime` | `H[23]` perdu (RAM) ; `totalKwhWh` intact ; `J[29]` et `M[11]` masqués à `0` jusqu'à `setDateTime` |
+| **État RTC après coupure (`exp_25_2`)** | Démarre au **`01/01/2000 00:00:00`** (`0xFFF2 = 0x41A0`), comptage bloqué | Figée au **`01/01/2000 00:00:00`** (`0x0900 = 00/00/48`), comptage bloqué |
+| **Impact coupure secteur sur les Wh** | `H[23]` perdu (RAM) ; `H[0..22]`, `J`, `M` (Flash) **masqués à `0`** jusqu'à `setDateTime` | `H[23]` perdu (RAM) ; `totalKwhWh`, `H[0..22]`, `J[0..28]`, `M[0..10]` restent lisibles |
 
 ---
 
@@ -508,12 +529,14 @@ L'architecture est découpée en trois couches distinctes pour isoler le protoco
         ├── SEM6000Manager.h/.cpp    # Couche 3 : Ordonnanceur multi-prises & Queue BLE
         └── main.cpp                 # Wi-Fi, NTP, Client Domoticz/MQTT & Boucle principale
 
-### Couche 1 : `SEM6000Device` (Pilote BLE Unifié `HW 2.0` / `HW 3.0` — Version `v0.4.0` « La Grande Réunification »)
+### Couche 1 : `SEM6000Device` (Pilote BLE Unifié `HW 2.0` / `HW 3.0` — Version `v0.4.1` « La Grande Réunification »)
 * Encapsule uniquement la communication GATT/NimBLE avec une prise (connexion, authentification 32 bits, commandes ON/OFF, synchronisation horloge, lecture `FFF2` si présente, `0x0400`, `0x0900` et historiques).
-* **Adaptations bi-génération transparentes (`v0.4.0`) :**
+* **Adaptations bi-génération transparentes (`v0.4.0` / `v0.4.1`) :**
   1. **Auto-détection de la génération matérielle dès `connect()` :** L'absence de la caractéristique `0xFFF2` (`m_pCharFFF2 == nullptr`) identifie immédiatement une prise `HW 3.0` (`isHardwareV3()`).
   2. **Décodage par longueur logique dans `handleNotification()` :** Utilisation de `expectedLen = (size_t)m_rxBuffer[1] + 4` pour localiser le marqueur `FF FF` et la checksum, éliminant automatiquement le padding `00 00` des paquets de 20 octets du `HW 3.0` (`0x1000`).
-  3. **Acquittement polymorphe `CMD_SET_3B` (`0x0F00`) :** Validation de `m_rxBuffer[5] == 0x00` lorsque la réponse fait 9 octets (`HW 2.0`) ou de `m_rxBuffer[4] == 0x00` lorsqu'elle fait 8 octets (`HW 3.0`).
+  3. **Acquittements polymorphes `CMD_SET_3B` (`0x0F00`) et `PIN` (`0x1700`, `v0.4.1`) :**
+     * Sur `0x0F00` : validation de `m_rxBuffer[5] == 0x00` lorsque la réponse fait 9 octets (`HW 2.0`) ou de `m_rxBuffer[4] == 0x00` lorsqu'elle fait 8 octets (`HW 3.0`).
+     * Sur `0x1700` (`changePin32` / `resetPinToDefault`, `v0.4.1`) : validation de `m_rxBuffer[4] == 0x00` sur les deux générations, et contrôle de l'écho sous-commande `m_rxBuffer[5]` restreint à `!isHardwareV3()` (`m_rxBuffer[5]` restant à `0x00` sur `HW 3.0`).
   4. **Décodage 24 bits Big-Endian en secondes dans `getTimerStatus()` (`0x0900`) :** `presetSeconds = (B11 << 16) | (B12 << 8) | B13`, et extraction systématique des octets cibles `targetSec..targetYear` même lorsque `active == false` (`action == 0x00`) pour permettre l'inspection de la sentinelle RAM post-coupure.
   5. **Validation structurelle des historiques `0x0A00` / `0x0C00` sur `HW 3.0` :** Acceptation des trames `0x0A00` et `0x0C00` sur `HW 3.0` dès lors que `m_rxBuffer[0] == 0x0F`, `m_rxLength == expectedLen` (`55`) et `m_rxBuffer[53..54] == 0xFF 0xFF`, avec mémorisation d'un indicateur de diagnostic `m_lastChecksumValid`.
   6. **Détection et correction de perte d'horloge bi-génération (`checkAndFixClockLoss`) :**
@@ -527,47 +550,93 @@ L'architecture est découpée en trois couches distinctes pour isoler le protoco
   * `dailyWh[29 - daysAgo]`
   * `monthlyWh[11 - monthsAgo]`
 
-### Couche 2 : `ManagedSEM6000` (Machine à États & Index Perpétuel Monotone Bi-Génération)
-Encapsule par **composition forte** une instance `SEM6000Device` et maintient en **NVS (`Preferences`)** le **Vrai Index Perpétuel Monotone (`uint32_t m_perpetualIndexWh`)** de chaque prise :
+### Couche 2 : `ManagedSEM6000` (`v0.2.0` — Architecture Simplifiée, Déterministe & Monotone Bi-Génération)
 
-1. **Calcul Différentiel de l'Index Perpétuel 32 bits (`m_perpetualIndexWh`) & Immunité aux Coupures Secteur :**
-   * **Pourquoi un accumulateur différentiel NVS est indispensable même sur `HW 3.0` :**
-     Lors d'une coupure secteur en milieu d'heure (ex. après `14 Wh` accumulés dans `H[23]`), la prise `HW 3.0` perd `H[23]` en RAM sans l'avoir versé dans `totalKwhWh`. Un calcul naïf `totalKwhWh + H[23]` reculerait de `14 Wh` et perdrait l'énergie consommée avant la coupure.
-   * **Algorithme sur `Hardware 3.0` (couple d'état `(m_lastTotalKwh0400, m_lastH23)`) :**
-     * *En cours d'heure (`totalKwhWh == m_lastTotalKwh0400` et `H[23] >= m_lastH23`)* :
-       $$\Delta\text{Wh} = H[23] - m\_\text{lastH23} \quad ; \quad m\_\text{perpetualIndexWh} \mathrel{+}= \Delta\text{Wh} \quad ; \quad m\_\text{lastH23} = H[23]$$
-     * *Sur détection de coupure secteur en cours d'heure (`0x0900` = `00 00 30`, ou `H[23] < m_lastH23` à `totalKwhWh` constant)* :
-       Les Wh accumulés avant la coupure étant déjà acquis dans `m_perpetualIndexWh`, on réinitialise la référence `m_lastH23 = 0` avant d'intégrer la nouvelle valeur `H[23]` post-resynchronisation ($\Delta\text{Wh} = H[23]$).
-     * *Au franchissement d'une ou plusieurs heures piles (`totalKwhWh > m_lastTotalKwh0400`, y compris après une longue coupure de l'ESP32-S3)* :
+Nous abandonnons les heuristiques complexes de détection de micro-coupures et l'usage de `0xFFF2` au profit d'une architecture déterministe alignée sur le fonctionnement réel de la SEM6000. `ManagedSEM6000` encapsule par **composition forte** une instance `SEM6000Device` et maintient en **NVS (`Preferences`)** le couple **`(m_perpetualIndexWh, m_lastCounterEpoch)`** de chaque prise :
+
+1. **Exclusivité d'Accès :**
+   * Une prise appairée à la passerelle ESP32-S3 est pilotée **exclusivement** par la passerelle (plus d'accès concurrent via l'application mobile constructeur susceptible d'écraser l'horloge avec un fuseau DST ou de réinitialiser des compteurs).
+
+2. **Cycle de Relevé Unifié (`Connect -> Auth -> Sync -> Collect -> Disconnect`) & Gestion de la `ZONE_GRISE` (Point A) :**
+   * **Référentiel temporel monotone :** Temps invariant sans changement d'heure saisonnier (ex. `UTC` ou `UTC+1` fixe permanent).
+   * **Hors fenêtre de bascule horaire (`01:30 <= mm:ss < 58:30` sur $T_{\text{ESP32}}$) :**
+     À chaque polling séquentiel, la passerelle exécute :
+     1. Connexion BLE & Authentification PIN 32 bits (`0x1700`),
+     2. **Synchronisation horaire systématique `setDateTime(T_ESP32)` (`0x0100`)** — ce qui guérit automatiquement toute éventuelle coupure secteur survenue depuis le poll précédent et démasque immédiatement les historiques Flash sur `HW 2.0`, sans aucune écriture `0x0800` perturbatrice,
+     3. Collecte de `0x0400` (télémétrie + `totalKwhWh`), `0x1000` (`P_max` mis en cache) et `0x0A00` (`hourlyWh[24]`, complété par `0x0B00` / `0x0C00` uniquement en cas de rattrapage post-absence sur `HW 2.0`),
+     4. Mise à jour monotone de l'Index Perpétuel NVS et déconnexion propre.
+   * **Aux abords d'une bascule d'heure pile (`58:30 -> 01:30`) — État `ZONE_GRISE` (Polling Prioritaire Différé) :**
+     1. **Pré-filtre $T_{\text{ESP32}}$ :** Tant que $T_{\text{ESP32}}$ se situe dans la fenêtre d'approche/bascule (`58:30` à `00:30`), l'ESP32 diffère la synchronisation et place la prise en état **`ZONE_GRISE` (prioritaire dès que $T_{\text{ESP32}}$ a dépassé la bascule)**.
+     2. **Débouclage sécurisé post-bascule par lecture de $T_{\text{prise}}$ :** Dès que $T_{\text{ESP32}}$ a franchi l'heure pile (`>= HH:00:30`), la prise en `ZONE_GRISE` est interrogée en priorité :
+        * On mesure $T_{\text{prise}}$ via la Sonde Timer (`0x0800` / `0x0900`) pour vérifier où en est l'horloge interne de la prise.
+        * **Si $T_{\text{prise}}$ est en l'an `2000` (amnésie post-coupure) OU si $T_{\text{prise}}$ a elle aussi déjà franchi `HH:00:00`** (aucun risque de reculer $T_{\text{prise}}$ avant la bascule !) $\rightarrow$ envoi de `setDateTime(T_ESP32)`, sortie de `ZONE_GRISE` et collecte de l'index.
+        * **Si $T_{\text{prise}}$ retarde de quelques secondes et se trouve encore avant `HH:00:00` (ex. `(HH-1):59:57`)** $\rightarrow$ interdiction formelle de recaler ou de collecter prématurément ; la prise reste en `ZONE_GRISE` prioritaire pour être reprise quelques secondes plus tard (après traitement d'une autre prise) dès qu'elle aura franchi naturellement sa propre bascule `HH:00:00`.
+
+3. **Calcul Monotone de l'Index Perpétuel piloté à 100 % par les Données & Rattrapage Post-Absence (Point B) :**
+   L'horloge de l'ESP32 n'est **jamais** utilisée pour deviner si une rotation horaire a eu lieu (éliminant tout double comptage) ; seules les données des registres de la prise font foi, selon deux régimes gouvernés par l'écart $\Delta T = T_{\text{ESP32}} - m\_\text{lastCounterEpoch}$ :
+   * **Plancher de monotonie absolu :**
+     $$\text{Plancher} = \max\big(m\_\text{perpetualIndexWh (NVS)},\ \text{lastDomoticzWh}\big)$$
+     Le nouvel index calculé est garanti $\ge \text{Plancher}$ en toutes circonstances.
+   * **Régime B1 — Scrutation Nominale ($\Delta T \le \text{Seuil\_Absence}$, ex. $3600\text{ s}$ paramétrable) :**
+     * **Sur `Hardware 3.0` :**
+       * Si `totalKwhWh > m_lastTotalKwh0400` (une heure pile a tourné) :
+         $$\Delta\text{Wh} = \max\Big(0,\ (\texttt{totalKwhWh} - m\_\texttt{lastTotalKwh0400}) + H[23] - m\_\text{lastH23}\Big)$$
+       * Sinon (`totalKwhWh == m_lastTotalKwh0400`) :
+         * Si $H[23] \ge m\_\text{lastH23}$ (même heure en cours) : $\Delta\text{Wh} = H[23] - m\_\text{lastH23}$.
+         * Si $H[23] < m\_\text{lastH23}$ (effacement de $H[23]$ en RAM lors d'une coupure en cours d'heure, les Wh antérieurs étant déjà acquis dans l'index NVS) : $\Delta\text{Wh} = H[23]$.
+     * **Sur `Hardware 2.0` (`totalKwhWh == 0`) :**
+       * **Même heure en cours** ($H[23] \ge m\_\text{lastH23}$ et pas de signature de décalage de `H[0..22]`) :
+         $$\Delta\text{Wh} = H[23] - m\_\text{lastH23}$$
+       * **Rotation d'heure pile détectée dans les données** (signature de décalage d'un cran vers la gauche du vecteur `H[0..22]` ou $H[23] < m\_\text{lastH23}$ avec $H[22] \ge m\_\text{lastH23}$) :
+         $$\Delta\text{Wh} = (H[22] - m\_\text{lastH23}) + H[23]$$
+       * **Coupure secteur en cours d'heure** ($H[23] < m\_\text{lastH23}$ et $H[22] < m\_\text{lastH23}$ sans décalage de `H[0..22]`) :
+         $H[23]$ d'avant coupure étant déjà acquis en NVS, $\Delta\text{Wh} = H[23]$.
+   * **Régime B2 — Reconstitution Post-Absence ($\Delta T > \text{Seuil\_Absence}$, paramétrable) :**
+     Lorsque l'ESP32 retrouve une prise après une absence prolongée ($\Delta T > 1\text{ h}$ : coupure ESP32, panne Wi-Fi, éloignement radio) :
+     * **Sur `Hardware 3.0` :** Reconstitution exacte directe par l'accumulateur Flash `totalKwhWh` :
        $$\Delta\text{Wh} = \max\Big(0,\ (\texttt{totalKwhWh} - m\_\texttt{lastTotalKwh0400}) + H[23] - m\_\text{lastH23}\Big)$$
-       $$m\_\text{perpetualIndexWh} \mathrel{+}= \Delta\text{Wh} \quad ; \quad m\_\text{lastTotalKwh0400} = \texttt{totalKwhWh} \quad ; \quad m\_\text{lastH23} = H[23]$$
-   * **Algorithme sur `Hardware 2.0` (`totalKwhWh == 0` permanent) :**
-     Intégration différentielle de `H[23]`, récupération du solde de fin d'heure dans `H[22]` lors du franchissement `HH:00:00` ($\Delta\text{Wh} = (H[22] - m\_\text{lastH23}) + H[23]$), remise à zéro de `m_lastH23` sur coupure secteur (`0xFFF2 == 0xFFFF`), et rattrapage multi-échelles (`hourlyWh[24]`, `dailyWh[30]`, `monthlyWh[12]`) après une absence prolongée de l'ESP32-S3.
-   * **Garde-fou universel d'émission Domoticz (commun `HW 2.0` & `HW 3.0`) :**
-     L'ESP32-S3 ne transmet **jamais** un index inférieur au dernier index publié afin de prévenir tout rejet ou débordement 32 bits dans la base SQLite de Domoticz.
+     * **Sur `Hardware 2.0` :** Reconstitution multi-échelles à partir des registres Flash démasqués par `setDateTime` en sommant le nombre entier d'heures révolues écoulées $K_h$ ($\Delta T \le 23\text{ h}$ via `H[23 - K_h .. 22]` en Flash) ou de jours révolus $K_j$ ($1\text{ j} \le \Delta T \le 29\text{ j}$ via `J[29 - K_j .. 29]` dans `0x0B00`), retranché du `m_lastH23` déjà compté avant l'absence et augmenté du nouveau `H[23]`.
 
-2. **Détection d'Amnésie Horloge & Maintien à l'Heure NTP :**
-   * **Sur `Hardware 2.0` :** Lecture de `0xFFF2` sans PIN. Si `Word0 == 0xFFFF`, injection immédiate de `setDateTime()` pour démasquer la Flash et relancer le comptage.
-   * **Sur `Hardware 3.0` (`0xFFF2` absente) :** Lecture de `0x0900` (`getTimerStatus`). Si `targetDay == 0 && targetMonth == 0` (`00 00 30`), la RTC est figée au `01/01/2020 00:00:00` suite à une micro-coupure $\rightarrow$ injection immédiate de `setDateTime()` pour relancer le comptage et démasquer `M[11]`/`J[29]`, suivie du réarmement de la sentinelle RAM (`setTimerAbs` + `stopTimer`). En régime nominal, recalage périodique en « Havre de Paix » (`HH:30:00`) si la dérive mesurée par la Sonde Timer dépasse 5 secondes.
+4. **Surveillance Unifiée de Surcharge :**
+   * Identique sur `HW 2.0` et `HW 3.0` : comparaison directe entre $P_{\text{mesurée}}$ (`0x0400`) et $P_{\max}$ (`0x1000` mis en cache).
 
-3. **Surveillance de Surcharge :**
-   * **Sur `Hardware 2.0` :** Surveillance légère via `0xFFF2` (`Word1` vs `Word0`).
-   * **Sur `Hardware 3.0` :** Comparaison directe lors du poll `0x0400` entre la puissance active mesurée $P_{\text{mesurée}}$ (ou $I_{\text{mesuré}}$) et la consigne $P_{\max}$ mise en cache lors de la lecture initiale de `0x1000`.
-
-4. **Résilience et Rattrapage Multi-Échelles Post-Panne de l'ESP32-S3 :**
-   Au redémarrage de l'ESP32-S3 après une absence prolongée (coupure Wi-Fi, maintenance ESP32, vacances) alors que les prises sont restées alimentées :
-   * **Sur `Hardware 3.0` :** Rattrapage direct et exact quelle que soit la durée d'absence grâce au différentiel Flash $\texttt{totalKwhWh} - m\_\texttt{lastTotalKwh0400}$.
-   * **Sur `Hardware 2.0` :** Calcul de $\Delta T = T_{\text{NTP}} - T_{\text{NVS}}$ et rattrapage via `hourlyWh[24]` ($\Delta T \le 23\text{ h}$), `dailyWh[30]` ($24\text{ h} < \Delta T \le 29\text{ j}$) ou `monthlyWh[12]` ($\Delta T > 30\text{ j}$).
-
-5. **Politique d'usure Flash NVS :**
-   * Sauvegarde en NVS (`Preferences`) déclenchée uniquement si $\Delta \ge 10\text{ Wh}$ ou si plus de 30 minutes se sont écoulées, garantissant une longévité de plus de 50 ans de la Flash de l'ESP32-S3.
+5. **Politique d'Usure Flash NVS :**
+   * Persistance en NVS (`Preferences`) de `(perp_wh, last_epoch, last_0400, last_h23, h_snap)` déclenchée sur rotation horaire, rattrapage post-absence, $\Delta \ge 10\text{ Wh}$ ou toutes les 30 minutes.
 
 ### Couche 3 : `SEM6000Manager`
-Ordonnance le parc de prises et assure la passerelle vers Domoticz :
-* **Contrainte Mono-Connexion BLE :** La prise n'acceptant qu'un seul client BLE à la fois, les connexions sont strictement séquentialisées (une prise après l'autre, pas de concurrence radio).
-* **Flotte de Passerelles Multi-Niveaux (Topologie) :**
-  * Dans un logement sur plusieurs niveaux (ex. 10 prises réparties entre cave, garage, arrière-cuisine derrière murs béton, salon et étages), plusieurs ESP32 exécutant le même firmware générique sont déployés par zone.
-  * **Attribution déclarative stricte (Master Controller) :** Chaque ESP32 détient sa propre table de prises assignées. Une prise n'est interrogée que par son ESP32 Maître exclusif pour éviter toute collision ou déconnexion sauvage.
-* **Synchronisation Réseau :** Distribution du temps NTP et publication HTTP/JSON ou MQTT vers Domoticz.
+Ordonnance le parc de prises (5 à 7+ prises par ESP32-S3) et assure la passerelle vers Domoticz :
+* **Séquencement Radio Strict & Priorité `ZONE_GRISE` :** Une seule connexion BLE à la fois ; les prises marquées en `ZONE_GRISE` sont débouclées en priorité dès la sortie de la fenêtre d'heure pile.
+* **Flotte de Passerelles Multi-Niveaux :** Attribution déclarative stricte (chaque prise a un unique ESP32 Maître).
+* **Synchronisation Réseau :** Temps NTP monotone et publication HTTP/JSON ou MQTT vers Domoticz.
+
+---
+
+## 4. Chantiers Ouverts — Gouvernance du Cycle de Vie du Parc, Arbitrage & Remplacements (Point C)
+
+> [!IMPORTANT]
+> ** Principes d'Architecture Retenus (Point C — À implémenter en Couche 3 après qualification d'endurance) :**
+>
+> 1. **Découplage Tripartite : Poste Métier (`Domoticz IDX`) $\leftrightarrow$ Prise Physique (`MAC`) $\leftrightarrow$ Releveur (`ESP32`)**
+>    * L'historique énergétique continu appartient au **Poste Métier** (ex. « Chargeur Vélo », « Lave-Linge », identifié par son `IDX` Domoticz), et non au boîtier plastique SEM6000 ni à la carte ESP32-S3 qui le scrute.
+>    * Un état miroir externe (topics **MQTT `Retained`** et/ou dernier index `sValue` lu depuis **Domoticz**) sauvegarde le couple `(IDX, MAC active, perpetualIndexWh, tareOffsetWh, lastEpoch)` hors de la NVS locale d'un ESP32.
+>    * **Conséquences directes :**
+>      * **Remplacement d'un ESP32-S3 défaillant ou migration d'une prise d'un ESP32 vers un autre :** Le nouvel ESP32 récupère automatiquement le dernier index du poste depuis le miroir MQTT / Domoticz sans remise à zéro ni saut.
+>      * **Remplacement d'une prise défaillante par une autre prise (neuve ou ayant déjà servi ailleurs) :** Opération de **Tare d'accostage** à l'enrôlement sur le poste (`Offset_Poste = Index_Poste_Actuel - Compteur_Interne_Nouvelle_Prise`), assurant une continuité 100 % transparente dans Domoticz.
+>
+> 2. **Enrôlement Sécurisé par PIN Binaire 32 bits & Procédure de Secours Matériel (`exp_25_6`)**
+>    * Dès l'enrôlement d'une prise dans le parc de la passerelle, l'ESP32 remplace le PIN usine `0000` par un **PIN binaire 32 bits hors BCD** (ex. dérivé d'un secret passerelle ou configuré, affichant un cadenas rouge 🔒 dans l'application mobile). Cela élimine à la racine tout `setDateTime` sauvage (DST smartphone) et tout `resetConsumptionData` accidentel.
+>    * En cas de perte totale des identifiants ou de retrait définitif d'une prise du parc, un **appui long ~10 secondes sur le bouton physique du relais** restaure l'état d'usine et ramène le code PIN à `0000` (`HW 2.0` comme `HW 3.0`).
+>
+> 3. **État `ATTENTE_ARBITRAGE` avec Rétention `HOLD_DOMOTICZ` à Deux Compartiments (Protection des Statistiques SQLite Domoticz)**
+>    * **Problème métier :** Domoticz agrège irréversiblement tout saut d'index reçu dans ses tables court terme (pas de 5 min sur 3 à 7 jours), moyen terme (30 jours) et long terme (totaux mensuels et annuels). Injecter à tort une consommation douteuse polluerait durablement les bilans mensuels et annuels. Parallèlement, la prise physique continue de tourner et d'enchaîner ses bascules horaires pendant que l'humain (potentiellement à distance) prend connaissance de l'alerte.
+>    * **Déclencheurs d'arbitrage :** Retour après absence dépassant la profondeur d'historique exploitable, recul du compteur brut `totalKwhWh` (`resetConsumptionData` / `factoryReset`), profil énergétique d'absence aberrant au regard du poste, ou échec d'authentification PIN.
+>    * **Mécanique à deux compartiments sous `HOLD_DOMOTICZ` :**
+>      Dès l'entrée en `ATTENTE_ARBITRAGE`, la passerelle lève une alerte vers l'utilisateur (notification / capteur d'état Domoticz / MQTT), **suspend l'envoi des index `sValue` du compteur vers Domoticz (`HOLD_DOMOTICZ`)**, mais **continue de relever et de synchroniser normalement la prise** à chaque cycle en séparant trois grandeurs en NVS :
+>      1. `m_confirmedBaseWh` : dernier index sain confirmé avant l'incident (déjà connu de Domoticz),
+>      2. `m_pendingDoubtfulWh` : énergie reconstruite pendant la fenêtre d'absence douteuse (figée en attente de verdict),
+>      3. `m_cleanSinceReturnWh` : énergie saine comptabilisée en temps réel par l'ESP32 **depuis le retour** de la prise (qui continue de s'incrémenter normalement d'heure en heure sans aucune perte, même si l'utilisateur répond plusieurs jours ou semaines plus tard).
+>    * **Dénouement à la décision de l'utilisateur (zéro perte du post-retour, zéro pollution SQLite) :**
+>      * **Décision « Rejeter l'absence douteuse » :** `m_pendingDoubtfulWh` est écarté ; la passerelle reprend immédiatement les publications vers Domoticz à `m_confirmedBaseWh + m_cleanSinceReturnWh`.
+>      * **Décision « Accepter l'historique d'absence » :** `m_pendingDoubtfulWh` est validé ; la passerelle publie vers Domoticz `m_confirmedBaseWh + m_pendingDoubtfulWh + m_cleanSinceReturnWh`.
 
 

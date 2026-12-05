@@ -1,0 +1,45 @@
+=== TIR PARTIE 1 (Qualification resetConsumptionData 0x0F0002 + Découverte bug ACK 8B changePin32 sur HW 3.0) ===
+
+>>> ▶️ Validation reçue (Bouton BOOT) !
+
+  --- [ÉTAPE 0] Mise à l'heure témoin (05/12/2026 12:00:00) & Photographie initiale de VÉLO ---
+    👉 setDateTime(05/12/2026 12:00:00) retourné : SEM_OK
+    📸 S0 : État initial                 | PIN=0x00000000 | RTC=2026 (SYNC)    | Nom="Vélo" | Rel=ON  | 0400_total= 34378 Wh | 24h=  64 | 30j=  431 | 12m= 4359 | Pmax=2500W | Tarifs=18/13c
+
+  --- [ÉTAPE 1] Envoi de resetConsumptionData() (0x0F0002) sur VÉLO ---
+    👉 resetConsumptionData() (0x0F0002) retourné : SEM_OK ✅
+    📸 S1 : Après resetConsumptionData   | PIN=0x00000000 | RTC=2026 (SYNC)    | Nom="Vélo" | Rel=ON  | 0400_total=     0 Wh | 24h=   0 | 30j=    0 | 12m=    0 | Pmax=2500W | Tarifs=18/13c
+
+>>> ▶️ Validation reçue (Bouton BOOT) !
+
+  --- [ÉTAPE 2A] Verrouillage de VÉLO avec PIN32 = 0xA5C3F17E ---
+    ❌ Échec de changePin32 ! (faux négatif v0.4.0 dû à ACK court 8 octets sur HW 3.0 : le PIN 0xA5C3F17E a bien été activé !)
+
+  --- [ÉTAPE 3B] Lecture prouvant l'activation effective de PIN=0xA5C3F17E ---
+    ⚠️ [S3 : Après factoryReset logiciel] Auth PIN 0x00000000 rejetée !
+    🔄 [S3 : Après factoryReset logiciel] Test du PIN alternatif 0xA5C3F17E...
+    📸 S3 : Après factoryReset logiciel  | PIN=0xA5C3F17E | RTC=2026 (SYNC)    | Nom="Vélo" | Rel=ON  | 0400_total=     0 Wh | 24h=   0 | 30j=    0 | 12m=    0 | Pmax=2500W | Tarifs=18/13c
+
+
+=== TIR PARTIE 2 (Reset physique bouton ~10s effaçant PIN32 0xA5C3F17E -> 0000 + Qualification factoryReset 0x0F0000) ===
+
+  --- [SONDAGE INITIAL APRÈS APPUI LONG ~10s SUR LE BOUTON PHYSIQUE DE VÉLO] ---
+    ℹ️ [État courant détecté] Auth PIN 0xA5C3F17E rejetée -> test du PIN alternatif...
+    📸 État courant détecté            | PIN=0x00000000 | RTC=2000 (AMNESIE) | Nom="Voltcraft" | Rel=ON  | 0400_total=     0 Wh | 24h=   0 | 30j=    0 | 12m=    0 | Pmax=3680W | Tarifs=200/255c
+
+  --- [ÉTAPE 3A] Pose du témoin (RTC = 05/12/2026 12:30:00, Pmax = 2100 W) ---
+  --- [ÉTAPE 3B] Envoi de factoryReset() logiciel (0x0F0000) sur VÉLO ---
+    👉 factoryReset() (0x0F0000) retourné : SEM_OK ✅
+    ⏳ Attente 3.5 secondes que VÉLO termine sa restauration d'usine...
+    📸 S3 : Après factoryReset logiciel  | PIN=0x00000000 | RTC=2000 (AMNESIE) | Nom="Voltcraft" | Rel=ON  | 0400_total=     0 Wh | 24h=   0 | 30j=    0 | 12m=    0 | Pmax=3680W | Tarifs=200/255c
+
+########################################################################################################################
+ 📊 BILAN CONSOLIDÉ — EXPÉRIENCE 25-6 : EFFET DES RESETS SUR VÉLO (HARDWARE 3.0 / FIRMWARE 1.30)
+########################################################################################################################
+ Étape                                | PIN actif  | RTC après coup | Nom GATT     | totalKwhWh | 24h/30j/12m (Wh)  | Pmax  | Tarifs HP/HC
+--------------------------------------+------------+----------------+--------------+------------+-------------------+-------+-------------
+ S0 : État initial avant tests        | 0x00000000 | 2026 (SYNC)    | Vélo         |   34378 Wh | 64/431/4359       | 2500W |  18/ 13 c
+ S1 : Après resetConsumptionData()    | 0x00000000 | 2026 (SYNC)    | Vélo         |       0 Wh | 0/0/0             | 2500W |  18/ 13 c
+ S2 : Après Reset Bouton (~10s)       | 0x00000000 | 2000 (AMNESIE) | Voltcraft    |       0 Wh | 0/0/0             | 3680W | 200/255 c
+ S3 : Après factoryReset() logiciel   | 0x00000000 | 2000 (AMNESIE) | Voltcraft    |       0 Wh | 0/0/0             | 3680W | 200/255 c
+########################################################################################################################
