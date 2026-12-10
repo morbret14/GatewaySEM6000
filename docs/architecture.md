@@ -101,8 +101,9 @@ Les expérimentations menées sur banc de test réel (`experiments/exp_02` à `e
   4. Cette même valeur est ajoutée au cumul du mois en cours : `monthlyWh[11] += hourlyWh[22]`.
 
 #### 3. Coupure Secteur, Seuil Critique de Micro-Coupure ($\le 400\text{ ms}$), Persistance Flash (`H[0..22]`, `J`, `M`) vs Volatilité RAM (`H[23]`) & État Amnésique (`exp_04`, `exp_05`, `exp_22`, `exp_24`, `exp_25_2`, `exp_25_3`, `exp_25_5`)
-* **Seuil critique de micro-coupure secteur & Absence de réserve capacitive (`exp_25_5`) :**
-  * Un balayage automatisé de coupures calibrées ($5000\text{ ms} \rightarrow 300\text{ ms}$ de consigne, soit $\Delta t_{\text{réel}} = 5100\text{ ms} \rightarrow 400\text{ ms}$ mesuré entre acquittements BLE `OFF` et `ON`), à vide ($0\text{ W}$) comme sous charge ($5,5\text{ W}$), démontre qu'**une micro-coupure secteur de $\le 400\text{ ms}$ suffit dans 100 % des cas à faire perdre l'horloge RTC d'une prise `HW 2.0`** (retour immédiat au `01/01/2000 00:00:00`). Il n'existe aucun maintien capacitif de plusieurs secondes : la moindre micro-coupure réseau impose donc un `setDateTime()` systématique par la passerelle.
+* **Seuil critique de micro-coupure secteur, Fin du « mythe du condensateur » & Limite électromécanique du banc (`exp_25_5`) :**
+  * Un balayage automatisé de coupures calibrées ($5000\text{ ms} \rightarrow 300\text{ ms}$ de consigne, soit $\Delta t_{\text{réel}} = 5100\text{ ms} \rightarrow 400\text{ ms}$ mesuré entre acquittements BLE `OFF` et `ON`), à vide ($0\text{ W}$) comme sous charge ($5,5\text{ W}$), démontre qu'**une micro-coupure secteur de $400\text{ ms}$ suffit dans 100 % des cas à faire perdre l'horloge RTC d'une prise `HW 2.0`** (retour immédiat au `01/01/2000 00:00:00`), enterrant définitivement le mythe d'une réserve capacitive de maintien de plusieurs secondes.
+  * **Borne supérieure liée aux contraintes électromécaniques :** Il n'a pas été possible de descendre en dessous de $400\text{ ms}$ réels ($300\text{ ms}$ de consigne + $100\text{ ms}$ d'aller-retour BLE incompressibles) en raison des **contraintes de réaction électromécaniques du relais coupeur** (inertie d'ouverture/fermeture des contacts, risque de rebond et d'arc électrique en commutation ultra-rapide). Ces $400\text{ ms}$ constituent donc un **majorant expérimental**, le seuil réel d'effondrement électronique interne étant probablement encore plus court : la moindre micro-coupure réseau impose par conséquent un `setDateTime()` systématique par la passerelle.
 * **Réinitialisation de la RTC au `01/01/2000 00:00:00` (`exp_25_2`) :**
   * Lors d'une coupure secteur vidant les condensateurs internes, l'anneau LED clignote en **bleu** au retour secteur et la RTC interne démarre au **`01/01/2000 00:00:00`** sur **`HW 2.0` comme sur `HW 3.0`** (démontré sans ambiguïté de modulo 24 bits en armant un timer cible au `02/01/2000 00:00:00` : $\Delta t = 86\,373\text{ s}$ sur `HW 2.0` dont les secondes s'écoulent, et $\Delta t = 86\,400\text{ s}$ sur `HW 3.0`).
 * **Calendrier Grégorien Interne & Ignorance Totale du DST (`exp_25_3`) :**
@@ -508,6 +509,7 @@ L'expérience de coupure secteur complète avec charge active avant coupure, à 
 | **Checksum `0x0A00` (24h, 55 o)** | Standard `(1 + sum(buf[2..51])) & 0xFF` sur les 24 slots | **Anomalie `FW 1.30`** : omet les premiers slots à gauche (`Slot[00..04]`) |
 | **Checksum `0x0B00` (30j, 127 o)** | Standard `(1 + sum(buf[2..123])) & 0xFF` | Standard vérifiée sur `[26..29]` (à confirmer sur `[00..25]`) |
 | **Checksum `0x0C00` (12m, 55 o)** | Standard `(1 + sum(buf[2..51])) & 0xFF` | **Anomalie `FW 1.30`** : inclut un biais interne lié à la date RTC |
+| **Tenue aux micro-coupures (`exp_25_5`)** | **Aucune réserve capacitive** : amnésie à 100 % dès **$400\text{ ms}$ réels** (plancher électromécanique du banc à relais ; vrai seuil interne $\le 400\text{ ms}$) | Non dotée de pile/supercapa RTC (amnésie identique sur coupure secteur) |
 | **État RTC après coupure (`exp_25_2`)** | Démarre au **`01/01/2000 00:00:00`** (`0xFFF2 = 0x41A0`), comptage bloqué | Figée au **`01/01/2000 00:00:00`** (`0x0900 = 00/00/48`), comptage bloqué |
 | **Impact coupure secteur sur les Wh** | `H[23]` perdu (RAM) ; `H[0..22]`, `J`, `M` (Flash) **masqués à `0`** jusqu'à `setDateTime` | `H[23]` perdu (RAM) ; `totalKwhWh`, `H[0..22]`, `J[0..28]`, `M[0..10]` restent lisibles |
 
@@ -526,7 +528,7 @@ L'architecture est découpée en trois couches distinctes pour isoler le protoco
     │       └── SEM6000Device.cpp
     └── src/
         ├── ManagedSEM6000.h/.cpp    # Couche 2 : Machine à états, horloge & Index Perpétuel
-        ├── SEM6000Manager.h/.cpp    # Couche 3 : Ordonnanceur multi-prises & Queue BLE
+        ├── SEMControlTower.h/.cpp   # Couche 3 : Tour de contrôle locale (piste BLE, radar & priorités)
         └── main.cpp                 # Wi-Fi, NTP, Client Domoticz/MQTT & Boucle principale
 
 ### Couche 1 : `SEM6000Device` (Pilote BLE Unifié `HW 2.0` / `HW 3.0` — Version `v0.4.1` « La Grande Réunification »)
@@ -603,7 +605,7 @@ Nous abandonnons les heuristiques complexes de détection de micro-coupures et l
 5. **Politique d'Usure Flash NVS :**
    * Persistance en NVS (`Preferences`) de `(perp_wh, last_epoch, last_0400, last_h23, h_snap)` déclenchée sur rotation horaire, rattrapage post-absence, $\Delta \ge 10\text{ Wh}$ ou toutes les 30 minutes.
 
-### Couche 3 : `SEM6000Manager`
+### Couche 3 : `SEMControlTower` (Tour de Contrôle Locale)
 Ordonnance le parc de prises (5 à 7+ prises par ESP32-S3) et assure la passerelle vers Domoticz :
 * **Séquencement Radio Strict & Priorité `ZONE_GRISE` :** Une seule connexion BLE à la fois ; les prises marquées en `ZONE_GRISE` sont débouclées en priorité dès la sortie de la fenêtre d'heure pile.
 * **Flotte de Passerelles Multi-Niveaux :** Attribution déclarative stricte (chaque prise a un unique ESP32 Maître).

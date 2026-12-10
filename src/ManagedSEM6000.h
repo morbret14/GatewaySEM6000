@@ -1,6 +1,6 @@
 /**
  * @file ManagedSEM6000.h
- * @brief Couche 2 (v0.2.0) : Architecture simplifiée et déterministe d'Index Perpétuel Monotone
+ * @brief Couche 2 (v0.2.1) : Architecture simplifiée et déterministe d'Index Perpétuel Monotone
  *        pour prises Voltcraft SEM6000-FR Bi-Génération (HW 2.0 / FW 1.24 & HW 3.0 / FW 1.30).
  *
  * Principes directeurs (SSOT docs/architecture.md Section 3) :
@@ -21,8 +21,8 @@
  *   - Zéro usage de la classe Arduino String (buffers fixes char[] exclusivement).
  *   - Zéro allocation dynamique dans pollCycle().
  *
- * @version 0.2.0
- * @requires SEM6000Device >= v0.4.0 (SEM6000_DEVICE_VERSION_HEX >= 0x000400)
+ * @version 0.2.1
+ * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
 #ifndef MANAGED_SEM6000_H
@@ -33,14 +33,14 @@
 #include <ctime>
 #include "SEM6000Device.h"
 
-static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000400,
-              "ManagedSEM6000 v0.2.0 requiert SEM6000Device >= v0.4.0");
+static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
+              "ManagedSEM6000 v0.2.1 requiert SEM6000Device >= v0.4.1");
 
 #define MANAGED_SEM6000_VERSION_MAJOR 0
 #define MANAGED_SEM6000_VERSION_MINOR 2
-#define MANAGED_SEM6000_VERSION_PATCH 0
-#define MANAGED_SEM6000_VERSION_HEX   0x000200
-#define MANAGED_SEM6000_VERSION_STR   "0.2.0"
+#define MANAGED_SEM6000_VERSION_PATCH 1
+#define MANAGED_SEM6000_VERSION_HEX   0x000201
+#define MANAGED_SEM6000_VERSION_STR   "0.2.1"
 
 enum ManagedLoadState : uint8_t {
     LOAD_NOMINAL = 0,
@@ -135,6 +135,12 @@ public:
      * @brief Force la sauvegarde immédiate en mémoire Flash NVS.
      */
     bool saveToNvs(bool forceNow = true);
+
+    /**
+     * @brief Acquitte le drapeau persistant d'anomalie ("anomaly" -> false en NVS)
+     *        tout en conservant intégralement l'Index Perpétuel et l'historique acquis.
+     */
+    bool acknowledgeAnomaly();
 
     /**
      * @brief Réinitialise la base NVS (« Nouvelle Histoire » explicite décidée par l'utilisateur).

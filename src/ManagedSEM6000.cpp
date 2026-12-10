@@ -1,8 +1,10 @@
 /**
  * @file ManagedSEM6000.cpp
- * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.0 (Architecture Simplifiée & Monotone).
- * @version 0.2.0
- * @requires SEM6000Device >= v0.4.0 (SEM6000_DEVICE_VERSION_HEX >= 0x000400)
+ * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.1 (Architecture Simplifiée & Monotone).
+ *        - v0.2.1 : Ajout de acknowledgeAnomaly() permettant d'acquitter en NVS un drapeau d'anomalie
+ *                   tout en préservant l'Index Perpétuel courant.
+ * @version 0.2.1
+ * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
 #include "ManagedSEM6000.h"
@@ -126,6 +128,14 @@ bool ManagedSEM6000::saveToNvs(bool forceNow) {
     m_lastSavedIndexWh  = m_perpetualIndexWh;
     m_lastNvsSaveMillis = nowMs;
     return true;
+}
+
+bool ManagedSEM6000::acknowledgeAnomaly() {
+    m_needsDecision = false;
+    if (!m_nvsInitialized) {
+        return true;
+    }
+    return saveToNvs(true);
 }
 
 bool ManagedSEM6000::resetNvsBaseline(uint32_t initialFloorWh) {

@@ -1,0 +1,286 @@
+# Backlog Produit, Services & Évolutions Architecturales — GatewaySEM6000
+
+## 0. Rôle & Gouvernance de ce Document
+
+Ce document constitue la **mémoire vivante et horodatée des idées, scénarios métier, services futurs et points d'ancrage logiciels** du projet **GatewaySEM6000**, en complément strict de `docs/architecture.md` :
+
+* **`docs/architecture.md` (SSOT Technique)** consigne **ce qui est expérimentalement prouvé, tranché et scellé** (protocole BLE, comportement matériel `HW 2.0` / `HW 3.0`, algorithmes en vigueur).
+* **`docs/backlog.md` (ce fichier)** capture **ce qui est en gestation ou différé volontairement**, afin de :
+  1. Ne perdre aucune idée de service ni aucun cas aux limites discuté en séance ;
+  2. Anticiper l'impact des services futurs sur l'architecture des Couches 2 (`ManagedSEM6000`) et 3 (`SEMControlTower` / MQTT / Domoticz) sans sur-concevoir trop tôt (*éviter les points d'ancrage codés à l'aveugle avant d'avoir posé le consommateur réel*) ;
+  3. **Permettre le recul critique dans le temps :** chaque fiche embarque obligatoirement un **cartouche de contexte technique d'époque** (date, versions exactes des composants, état d'avancement de `docs/architecture.md` et `GEMINI.md`). Lorsqu'une fiche mûrit pour être implémentée, ce cartouche permet de juger ce qui relevait d'un fait physique immuable ou d'une hypothèse formulée alors que certains briques (ex. MQTT / Domoticz) n'existaient pas encore.
+
+### Cycle de Maturité d'une Fiche
+1. `IDÉE / RÉFLEXION` — Vision métier formulée, premières pistes et ordres de grandeur posés.
+2. `ANALYSÉE (ATTENTE ANCRAGE)` — Compromis techniques pesés, points d'ancrage identifiés, en attente de la brique consommatrice (ex. Couche 3 MQTT/Domoticz) pour figer les signatures exactes.
+3. `PRÊTE À SPÉCIFIER / CODER` — Interfaces d'entrée/sortie tranchées de bout en bout.
+4. `IMPLÉMENTÉE & INTÉGRÉE SSOT` — Basculée dans `docs/architecture.md` et validée sur banc.
+
+---
+
+## Index Rapide des Fiches
+
+| ID | Titre | Catégorie | Statut actuel | Créée le |
+| :--- | :--- | :--- | :---: | :---: |
+| **[BKL-001](#bkl-001--scène-1--prise--kidnappée--absence-anormale--arbitrage-hold_domoticz)** | Scène 1 : Prise « Kidnappée » / Absence anormale & Arbitrage `HOLD_DOMOTICZ` à 3 compartiments | Résilience & Intégrité Index | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
+| **[BKL-002](#bkl-002--scène-2--découplage-idx--mac--esp32-tare-de-remplacement--miroir-mqtt)** | Scène 2 : Découplage `IDX <-> MAC <-> ESP32`, Tare de remplacement & Miroir d'état MQTT | Cycle de Vie Matériel | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
+| **[BKL-003](#bkl-003--enrôlement-sécurité-par-pin-binaire-32-bits--procédure-de-secours-bouton-10-s)** | Enrôlement sécurité par PIN binaire 32 bits & Procédure de secours physique (bouton ~10 s) | Sécurité & Exclusivité | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
+| **[BKL-004](#bkl-004--polling-dynamique-adaptatif-par-profil-de-charge--poll-léger-0x0400)** | Polling Dynamique Adaptatif par profil de charge & séparation Poll Léger / Poll Complet | Ordonnanceur BLE & Radio | `IDÉE / RÉFLEXION` | 2026-12-06 |
+| **[BKL-005](#bkl-005--services-métier-intelligents-dérivés-des-profils-énergétiques)** | Services métier intelligents (Fin de cycle LL/SL, Santé Congélateur, Charge VE, Mode Labo/Loupe, Délestage) | Services Domotiques | `IDÉE / RÉFLEXION` | 2026-12-06 |
+| **[BKL-006](#bkl-006--polissages-techniques-différés-sur-lexistant-couche-2)** | Polissages techniques différés identifiés sur `ManagedSEM6000 v0.2.0` | Qualité Code Embarqué | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
+| **[BKL-007](#bkl-007--supervision--pilotage-des-semcontroltower-dans-domoticz--failover-autonome-multi-tours)** | Supervision & Pilotage des `SEMControlTower` dans Domoticz + Réorganisation autonome Multi-Tours (Tour HS / Ajout à chaud) | Architecture Réseau & Haute Dispo | `IDÉE / RÉFLEXION` | 2026-12-07 |
+| **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
+| **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IDÉE / RÉFLEXION` | 2026-12-09 |
+
+---
+
+## Détail des Fiches
+
+---
+
+### BKL-001 — Scène 1 : Prise « Kidnappée » / Absence anormale & Arbitrage `HOLD_DOMOTICZ`
+
+* **Statut :** `ANALYSÉE (ATTENTE ANCRAGE)`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * `SEM6000Device` : **`v0.4.1`** (scellé, bi-génération `HW 2.0 / FW 1.24` et `HW 3.0 / FW 1.30`).
+  * `ManagedSEM6000` : **`v0.2.0`** (validé sur absence 16h30 et coupures en charge ; ne possède pour l'instant qu'un unique entier `m_perpetualIndexWh` et un booléen muet `m_needsDecision`).
+  * `SEMControlTower` / `MQTT` / `Domoticz` (Couche 3) : **Non démarrés** (aucun broker ni contrat de topics encore posé).
+  * `docs/architecture.md` : Campagne `exp_25_1` à `exp_25_6` intégrée (persistance Flash de `H[0..22]`, `J[0..29]`, `M[0..11]` prouvée ; `resetConsumptionData 0x0F0002` prouvé destructeur pour `totalKwhWh` sur `HW 3.0`).
+  * `GEMINI.md` : Directives mémoire statique stricte (zéro `String`, zéro allocation volatile).
+
+#### 1. Problème Métier & Scénario (« Se jouer le film »)
+Lorsqu'une prise réapparaît après une absence prolongée ou avec des compteurs incohérents (prise empruntée ponctuellement ailleurs, ESP32 resté éteint longtemps, `totalKwhWh` retombé à `0` après un reset, ou profil d'énergie accumulé pendant l'absence aberrant vis-à-vis du poste habituel) :
+1. **Irréversibilité statistique dans Domoticz :** Domoticz consolide les index reçus en pas de **5 minutes** (sur 3 à 7 jours), puis en barres **journalières** (sur ~30 jours) et enfin en totaux **mensuels / annuels** dans sa base SQLite. Si l'ESP32 envoie d'office un saut d'index douteux, ce pic polluera définitivement toutes les échelles statistiques (mois et année compris).
+2. **Asynchronisme humain :** L'utilisateur peut être absent (vacances, déplacement) et ne trancher (« Accepter » ou « Rejeter » cet historique d'absence) que plusieurs heures, jours ou semaines plus tard. Pendant tout ce temps, la prise physique est rebranchée à sa place légitime, continue de consommer des Wh sains et enchaîne ses bascules horaires.
+
+#### 2. Solution Retenue : État `ATTENTE_ARBITRAGE` + Rétention `HOLD_DOMOTICZ` à 3 Compartiments
+* Dès détection d'un cas douteux au retour, la prise passe en `ATTENTE_ARBITRAGE` :
+  * **Côté réseau / Domoticz :** Émission d'une alerte qualifiée vers l'utilisateur, et **gel de la publication de l'index énergétique cumulé vers Domoticz (`holdDomoticzPublish = true`)** afin de garder la base SQLite Domoticz intacte.
+  * **Côté prise / ESP32 :** La prise continue d'être synchronisée (`setDateTime`) et relevée normalement à chaque cycle, mais `ManagedSEM6000` répartit les Wh en **3 compartiments NVS étanches** :
+    1. `m_confirmedBaseWh` : dernier index perpétuel sain connu et déjà envoyé à Domoticz avant l'incident ;
+    2. `m_pendingDoubtfulWh` : bloc d'énergie reconstitué sur la fenêtre d'absence douteuse (figé en quarantaine) ;
+    3. `m_cleanSinceReturnWh` : énergie saine comptabilisée en continu par l'ESP32 **depuis le retour** de la prise.
+* **Dénouement sans perte lors de la décision humaine :**
+  * **Choix « Rejeter l'historique douteux » :** `m_perpetualIndexWh = m_confirmedBaseWh + m_cleanSinceReturnWh` (`m_pendingDoubtfulWh` purgé), levée de `HOLD_DOMOTICZ` et reprise immédiate des publications Domoticz.
+  * **Choix « Accepter l'historique d'absence » :** `m_perpetualIndexWh = m_confirmedBaseWh + m_pendingDoubtfulWh + m_cleanSinceReturnWh`, levée de `HOLD_DOMOTICZ` et reprise des publications.
+
+#### 3. Audit d'Écart par rapport à `ManagedSEM6000 v0.2.0` (Points d'ancrage à ajouter plus tard)
+* Aujourd'hui, `ManagedSEM6000.cpp` (ligne 593) exécute directement `m_perpetualIndexWh += deltaWh` en sortie d'absence, ce qui interdit un rejet ultérieur.
+* Il manque également :
+  * Un code motif explicite (`ManagedAnomalyReason` : `PIN_AUTH_FAILED`, `RAW_COUNTER_RESET`, `ABSENCE_OVERFLOW`, `SUSPICIOUS_ENERGY_PROFILE`).
+  * L'exploitation du registre mensuel `0x0C00` (`monthlyWh[12]`) pour étendre la reconstitution post-absence sur `HW 2.0` au-delà de `29 jours` (jusqu'à `11 mois`).
+* **Pourquoi différé volontairement :** La signature exacte des commandes d'arbitrage (`resolveArbitrationAccept` / `Reject` ou tarif partiel) dépendra directement du canal de commande retenu dans MQTT / Domoticz lors de la construction de la Couche 3.
+
+---
+
+### BKL-002 — Scène 2 : Découplage `IDX <-> MAC <-> ESP32`, Tare de Remplacement & Miroir MQTT
+
+* **Statut :** `ANALYSÉE (ATTENTE ANCRAGE)`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.0` | Couche 3 (`SEMControlTower`, MQTT, Domoticz) non démarrée.
+  * Parc réel inventorié dans `docs/SEM6000 - adresses MAC de mes equipements.txt` : **10 prises** mixtes (`7 x HW 2.0` + `3 x HW 3.0`).
+
+#### 1. Problème Métier & Scénarios couverts
+Dans la vie réelle d'une installation domotique sur plusieurs années, trois événements matériels surviennent inévitablement :
+1. **Remplacement d'une prise SEM6000 grillée sur un poste existant** (ex. « Congélateur » à `12 000 Wh` dans Domoticz) :
+   * Soit par une **prise neuve** (`0 Wh`),
+   * Soit par une **prise d'occasion déjà utilisée ailleurs** (ex. une `HW 3.0` affichant `50 000 Wh` dans `0x0400`, ou une `HW 2.0` ayant `800 Wh` dans ses 24h).
+   * *Piège identifié dans `ManagedSEM6000 v0.2.0` (ligne 521) :* au 1ᵉʳ démarrage (`!m_nvsInitialized`), `seedWh = max(domoticzFloorWh, rawPlugApparentWh)` provoquerait un bond catastrophique de `+38 000 Wh` dans Domoticz si la prise de remplacement affiche `50 000 Wh` !
+2. **Remplacement d'un ESP32-S3 défaillant par un ESP32-S3 neuf (Flash NVS vierge).**
+3. **Bascule (migration) d'une prise connue d'un ESP32-S3 vers un autre ESP32-S3** pour équilibrer la couverture radio BLE du logement.
+
+#### 2. Solution Retenue : Architecture Tripartite + Tare d'Accostage + Miroir `MQTT Retained`
+* **L'identité persistante est le Poste Métier (`Domoticz IDX` / nom fonctionnel)**, pas la `MAC` de la prise ni l'ESP32 :
+  * **Tare d'accostage lors d'un remplacement de prise :** À l'affectation d'une nouvelle `MAC` sur un `IDX` existant, la passerelle photographie l'état interne courant de la prise entrante (`raw0400_initial`, `h23_initial`, `hourlySnap_initial`) comme **référence zéro**, tout en initialisant `m_perpetualIndexWh = Index_Actuel_Poste_Domoticz`. Qu'elle affiche `0 Wh` ou `50 000 Wh` à l'arrivée, seul son $\Delta\text{Wh}$ futur fera grimper l'index du poste.
+  * **Miroir d'état externe (`MQTT Retained`) pour la survie hors NVS :** Chaque sauvegarde NVS publie en miroir sur un topic dédié (ex. `sem6000/state/<idx>`) la structure compacte d'état (`mac`, `perpetualIndexWh`, `lastCounterEpoch`, `lastTotalKwh0400`, `lastH23`). Un ESP32 neuf ou repreneur hydrate instantanément sa NVS depuis ce message `Retained` sans même perdre la fraction d'heure en cours dans `H[23]` !
+
+#### 3. Questions à trancher lors de la conception Couche 3
+* Format de la table d'affectation `IDX <-> MAC <-> ESP32 maître` : fichier de configuration statique compilé dans un premier temps, ou configuration dynamique pilotable via MQTT Retained ?
+
+---
+
+### BKL-003 — Enrôlement Sécurité par PIN Binaire 32 bits & Procédure de Secours Bouton ~10 s
+
+* **Statut :** `ANALYSÉE (ATTENTE ANCRAGE)`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * **Validé expérimentalement le `2026-12-05` dans `exp_25_6`** sur *Vélo* (`HW 3.0 / FW 1.30`) avec correction du pilote en **`SEM6000Device v0.4.1`** (`RX[5] = 0x00` sur `HW 3.0` pour `0x1700`).
+
+#### 1. Faits acquis & Opportunité de Sécurité (Double tranchant)
+* Poser un **PIN binaire 32 bits contenant des octets hors `0..9`** (ex. `0xA5C3F17E`) affiche la prise en **rouge avec un cadenas rouge 🔒** dans l'application mobile Voltcraft et désactive le bouton ON/OFF global.
+* Comme l'authentification `0x1700` précède systématiquement `0x0100` (`setDateTime`), **aucun smartphone** ne peut ni couper le relais, ni lancer un `resetConsumptionData()` destructeur, ni écraser l'horloge monotone de la prise avec une heure d'été (DST).
+* *Effet miroir (« outil de terreur » sur le PIN `0000` par défaut) :* Toute prise laissée en `0000` à portée radio BLE peut être verrouillée en une fraction de seconde par un tiers ; verrouiller nos propres prises dès l'enrôlement est donc aussi une **mesure d'autodéfense**.
+* **Filet de sécurité matériel validé (`exp_25_6`) :** Un appui maintenu **~10 secondes** sur le bouton physique de la prise déclenche un Factory Reset complet et ramène le PIN à `0000` (`0x00000000`), au prix de l'effacement des compteurs internes de la prise (sans impact sur l'index perpétuel déjà sauvegardé côté ESP32/Domoticz !).
+
+#### 2. Points à concevoir en Couche 3
+* **Stratégie de génération/stockage du PIN 32 bits :** PIN 32 bits unique du parc stocké en configuration secrète (`secrets.h` hors Git), ou PIN 32 bits déterministe dérivé par hachage `(Secret_Maison + MAC_Prise)` (zéro table de mots de passe à maintenir, recalculable automatiquement par n'importe quel ESP32 de la maison !).
+* Séquence d'enrôlement automatique : tenter d'abord `authenticate32(PIN32_Parc)` ; en cas de rejet, tenter `0x00000000` (prise neuve ou sortant d'un reset bouton 10 s) et appliquer automatiquement `changePin32(0x00000000, PIN32_Parc)` + configuration standard.
+
+---
+
+### BKL-004 — Polling Dynamique Adaptatif par Profil de Charge & Poll Léger (`0x0400`)
+
+* **Statut :** `IDÉE / RÉFLEXION`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.0` (actuellement 1 seul mode `pollCycle()` complet exécuté à période fixe dans `exp_24` : 15 s / 30 s / 60 s).
+  * Parc cible : **10 prises** mixtes (`HW 2.0` MTU 23 + `HW 3.0` MTU 160) partageant l'antenne 2,4 GHz de l'ESP32-S3 avec le Wi-Fi.
+  * Fait physique clé acquis (`exp_25_5` du `2026-12-05`) : une micro-coupure $\le 400\text{ ms}$ suffit à effacer `H[23]` en RAM et bloquer la RTC.
+
+#### 1. Vision & Problématique
+Adapter dynamiquement et individuellement la période de scrutation $T_{\text{poll}}$ de chaque prise selon **la nature de l'équipement raccordé** et **son état électrique instantané constaté**, plutôt que d'infliger une période fixe uniforme à tout le parc.
+
+#### 2. Les 5 Critères Objectifs gouvernant le $T_{\text{poll}}$ optimal
+1. **Critère Thermique / Surcharge ($P / P_{\max}$) [Priorité #1] :** Accélération immédiate dès que la charge approche du seuil critique (ex. $> 75..85\%$) pour permettre l'alerte ou le délestage avant coupure matérielle.
+2. **Critère d'Exposition à la Perte RAM `H[23]` sur Micro-Coupure ($\propto P$) :**
+   * En cas de micro-coupure secteur en cours d'heure, l'énergie perdue est bornée par $E_{\text{perdue max}} \approx P \times T_{\text{poll}}$.
+   * À **$2200\text{ W}$** (*Smart EQ* : $36,7\text{ Wh/min}$, soit $1\text{ Wh}$ toutes les $1,63\text{ s}$), un poll trop espacé ($15\text{ min}$) risquerait de perdre jusqu'à **$550\text{ Wh}$** sur une micro-coupure, alors qu'un poll à **$60..90\text{ s}$** plafonne ce risque à **$37..55\text{ Wh}$** tout en économisant la radio.
+   * À **$0..80\text{ W}$** (*Congélateur* : $\le 1,3\text{ Wh/min}$), un poll à $120..180\text{ s}$ n'expose au pire qu'à $0..4\text{ Wh}$.
+3. **Critère de Résolution Graphique Domoticz ($300\text{ s} = 5\text{ min}$) :** Impose un plafond $T_{\max} \approx 180..240\text{ s}$ même en veille afin de garantir au moins un point par tranche de 5 minutes dans Domoticz et d'éviter tout *Sensor Timeout*.
+4. **Critère Cinématique ($|\Delta P / \Delta t|$ — Fronts vs Plateaux) :** Ce sont les variations brusques de puissance qui portent les événements métier. Règle : **resserrer immédiatement $T_{\text{poll}}$ sur front $|\Delta P| > \text{seuil}$**, puis **relâcher progressivement (backoff)** lorsque la puissance reste stable sur $N$ mesures consécutives.
+5. **Critère de Budget Radio 2,4 GHz & Découplage « Poll Léger » vs « Poll Complet » :**
+   * Maintenir le taux d'occupation BLE global $\le 30..40\%$ pour préserver la fluidité Wi-Fi/MQTT et la réactivité (< 1 s) aux ordres `ON/OFF`.
+   * **Idée clé d'architecture Couche 2 :** Pour les scrutations rapides ($5..20\text{ s}$), inutile d'écrire `setDateTime` ni de transférer les 55 octets de `0x0A00` (3 paquets BLE sur `HW 2.0`) à chaque passage ! Séparer :
+     * **`pollFastTelemetry()` (`0x0400` seul)** : lecture ultra-légère de `W, V, A, Relais, totalKwhWh` ;
+     * **`pollCycle()` (Complet : `Sync + 0x0400 + 0x0A00 + Index Perpétuel`)** : cadencé toutes les `60..180 s` (et systématiquement après `ZONE_GRISE`).
+
+#### 3. Matrice Initiale des 5 Profils Types du Parc
+
+| Profil de Poste | Équipements cibles du parc | Dynamique de charge | Cadencement adaptatif envisagé |
+| :--- | :--- | :--- | :--- |
+| **`PROFIL_VE`** | *Smart EQ* (`2,2 kW` HW2), *Vélo* (HW3) | Bistable long : veille `0 W` (18h) / plateau `2200 W` (4-8h) / queue BMS. | Veille : `180 s` \| Front début/fin : `15..20 s` \| Plateau établi (> 3 min) : **`60 s`** (HW2) / **`90 s`** (HW3). |
+| **`PROFIL_CYCLIQUE`** | *Lave-linge* (HW3), *Sèche-linge* (HW3), *Lave-vaisselle* (HW2) | Multi-phases 1h à 3h : chauffe `2000 W`, moteur `100..600 W`, pauses `2..5 W` trompeuses. | Éteint : `180..240 s` \| Cycle actif ($P > 10\text{ W}$) : **`20..30 s`** \| Maintien post-baisse (`< 8 W`) à **`30 s` pendant 10 min** avant retour veille. |
+| **`PROFIL_FROID`** | *Congélateur cuisine* (HW2) | Thermostatique lent : `0 W` (35 min) / `80 W` (20 min). | Normal (ON ou OFF) : **`120..180 s`** \| Marche continue anormale ($> 90\text{ min}$) : **`30 s`** + alerte. |
+| **`PROFIL_IT_MEDIA`** | *Bureau* (HW2), *Chambre Cédric* (HW2), *Salon* (HW2) | Fond `20..40 W`, pointes calcul/jeu `300..500 W`. | Éteint (`< 8 W`) : `180..240 s` \| Idle stable : `60..90 s` \| Pointe ou $|\Delta P| > 40\text{ W}$ : **`20..30 s`**. |
+| **`PROFIL_LABO_LOUPE`** | *Théoule* (HW2) ou toute prise ciblée à la demande | Campagne d'observation fine ponctuelle (« ne rien rater »). | Repos : `180 s` \| **Mode Loupe activé à la demande (avec auto-expiration TTL ex. 30 min / 2 h)** : **`5..10 s`** en `pollFastTelemetry()` + `pollCycle()` toutes les `60 s`. |
+
+---
+
+### BKL-005 — Services Métier Intelligents Dérivés des Profils Énergétiques
+
+* **Statut :** `IDÉE / RÉFLEXION`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * Idées issues des discussions des `05/12/2026` et `06/12/2026` autour de la valorisation des mesures temps réel et des historiques en Couche 3 / Domoticz.
+
+#### Catalogue d'Idées de Services Futurs à Préserver
+1. **Détection fiable de fin de cycle Électroménager (*Lave-linge, Sèche-linge, Lave-vaisselle*) :**
+   * Machine à états filtrant les pauses intermédiaires de trempage/refroidissement à basse puissance afin de notifier l'utilisateur uniquement lorsque le cycle est réellement achevé (avec bilan en Wh et coût € de la tournée !).
+2. **Sentinelle Santé & Sécurité Alimentaire du *Congélateur* :**
+   * Suivi glissant du **rapport cyclique (duty-cycle)** et de la durée continue des phases ON / OFF :
+     * *Alerte Porte Ouverte / Givre / Compresseur bloqué ON :* si phase ON continue $> T_{\text{max ON}}$ (ex. 90-120 min) ou duty-cycle 24h en forte dérive.
+     * *Alerte Panne Froid / Disjonction :* si puissance reste à `0 W` pendant $> T_{\text{max OFF}}$ (ex. 2 à 3 heures) ou si la prise devient injoignable en BLE !
+3. **Suivi de Session de Charge *Smart EQ* & *Vélo* :**
+   * Compteur de session automatique (Wh injectés depuis le branchement, durée, détection de fin d'équilibrage BMS) et possibilité d'arrêt programmé ou d'autorisation conditionnée aux heures creuses / production solaire éventuelle.
+4. **Délestage Préventif Intelligent (Intra-prise et Inter-prises) :**
+   * Exploitation de `loadPercent` ($P / P_{\max}$) pour alerter ou couper proprement une charge secondaire différable (ex. suspendre *Smart EQ* ou *Vélo*) avant déclenchement de la sécurité thermique matérielle d'une prise ou dépassement de l'abonnement général.
+5. **Détecteur d'Anomalie de Profil au Retour d'Absence (Couplage avec `BKL-001`) :**
+   * Comparer l'énergie moyenne horaire constatée pendant une absence de l'ESP32 ($\Delta\text{Wh}_{\text{absence}} / \Delta T$) à l'enveloppe habituelle du poste (ex. un *Congélateur* qui reviendrait d'absence avec l'équivalent de `2000 W` continus lève automatiquement `SUSPICIOUS_ENERGY_PROFILE` -> `ATTENTE_ARBITRAGE`).
+6. **Prise « Renifleuse / Banc Métrologique » à la demande (`Mode Loupe` à TTL) :**
+   * Permettre depuis Domoticz / MQTT de placer temporairement une prise en acquisition haute fréquence (`5..10 s`) pendant une fenêtre bornée (TTL auto-expirant) pour diagnostiquer le comportement électrique fin d'un appareil.
+
+---
+
+### BKL-006 — Polissages Techniques Différés sur l'Existant (Couche 2)
+
+* **Statut :** `ANALYSÉE (ATTENTE ANCRAGE)`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
+  * `ManagedSEM6000 v0.2.0` (`src/ManagedSEM6000.cpp`, 672 lignes).
+
+#### Points notés pour intégration groupée lors de la future passe `ManagedSEM6000 v0.3.0`
+1. **Optimisation de `nearPostBascule` (`src/ManagedSEM6000.cpp`, ligne 384) :**
+   * Actuellement : `bool nearPostBascule = m_inGreyZone || (secInHour >= 30 && secInHour < 90);` déclenche `verifyPlugReadyPastBascule()` (Sonde Timer `0x0800/0x0900`) à chaque poll tombant entre `HH:00:30` et `HH:01:30`, même si la prise a déjà été vérifiée et resynchronisée à `HH:00:32` (soit un 2ᵉ sondage superflu à `HH:01:02` quand la période vaut 30 s).
+   * *Correctif simple prévu :* Mémoriser `m_lastUnblockedHourEpoch` (l'heure entière `espEpoch / 3600` déjà validée post-bascule) pour n'exécuter la Sonde Timer **qu'au plus une seule fois par heure** lors de la sortie de `ZONE_GRISE`.
+2. **Mise à niveau de l'assertion d'en-tête `@requires` :** *(Fait le `2026-12-06` lors du passage en `ManagedSEM6000 v0.2.1` avec `acknowledgeAnomaly()`).*
+
+---
+
+### BKL-007 — Supervision & Pilotage des `SEMControlTower` dans Domoticz + Failover Autonome Multi-Tours
+
+* **Statut :** `IDÉE / RÉFLEXION`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-07`) :**
+  * `SEM6000Device` : **`v0.4.1`** (scellé).
+  * `ManagedSEM6000` : **`v0.2.1`** (ajout `acknowledgeAnomaly()` validé sur banc réel).
+  * `SEMControlTower` : **`v0.1.1`** (Radar Passif continu Core 0 `0 % TX`, coupe-circuit Radar, réveil `PRIO3_WAKE` et débusquage des cibles furtives validés sur banc réel dans `exp_26`).
+  * `MQTT` & `Domoticz` : **Page vierge** côté infrastructure (Raspberry Pi 4 hôte de Domoticz ; installation de `Mosquitto` à venir ; parc cible de **2 ESP32-S3 actifs + 1 ESP32-S3 de secours** exécutant un binaire unique).
+
+#### 1. Vision Métier : Faire de chaque Tour un Équipement de 1ᵉʳ Rang dans Domoticz
+Plutôt que de laisser les ESP32-S3 invisibles sous forme de simples ponts transparents, chaque `SEMControlTower` est exposée et pilotable directement dans Domoticz (créée automatiquement si `MQTT Auto-Discovery` est retenu) :
+
+* **A. Télémétrie & Supervision d'une Tour dans Domoticz :**
+  1. **État de Vie (`Online` / `Offline` immédiat via MQTT *Last Will & Testament*) :** Permet de distinguer en 1 seconde la chute d'un ESP32 (alim USB / Wi-Fi) d'une disjonction électrique d'un groupe de prises, et de déclencher une alerte Domoticz dédiée.
+  2. **Météo Radio & Charge Piste :** `RSSI Wi-Fi (dBm)` de l'ESP32, taux d'occupation de la piste BLE (`%`), nombre de prises gérées `Actives / Muettes`.
+  3. **Santé Système Longue Durée (`Free Heap` en Ko & Uptime) :** Courbe Domoticz prouvant visuellement l'absence totale de fuite mémoire ou de fragmentation sur plusieurs mois.
+  4. **Bandeau Texte Radar (`Text Sensor`) :** Synthèse lisible d'un coup d'œil dans Domoticz (ex. `"Escadrille: 5/5 OK | 🎯 1 cible SEM6000 non assignée: a3:00:00:xx:xx:xx (HW 3.0, -68 dBm)"`).
+
+* **B. Commandes Opérateur d'une Tour depuis Domoticz (`Selector Switch`) :**
+  1. **`Nominal`** : Scrutation normale du secteur assigné.
+  2. **`Pause Maintenance Smartphone (TTL auto-expirant 15 min)`** : Libère 100 % de la piste GATT pendant 15 minutes pour permettre à l'utilisateur d'interroger une prise (en PIN `0000`) avec l'application mobile Voltcraft sans conflit de canal BLE, avec retour automatique en `Nominal` à expiration du TTL.
+  3. **`Scan / Inventaire Radar`** : Rafraîchit immédiatement le rapport complet des cibles vues et de leurs `RSSI` sur MQTT et dans le bandeau texte Domoticz.
+  4. **`Veille / Réserve (Cold-Warm Standby)`** : Mode nominal du 3ᵉ ESP32 de secours lorsqu'il est sous tension (Radar passif actif à `0 % TX`, prêt à reprendre un secteur à chaud, zéro connexion GATT engagée).
+  5. **`Reboot Tour`** : Redémarrage propre à distance (`ESP.restart()`).
+
+* **C. Frontière ergonomique assumée :**
+  * Domoticz porte 100 % de la supervision visuelle et des commandes par états/boutons.
+  * La saisie textuelle libre (déclaration initiale d'une adresse MAC `"94:a9:a8:..."` dans le manifeste du parc) reste opérée côté MQTT (`Retained` JSON via *MQTT Explorer* ou outil léger dédié).
+
+#### 2. Élasticité du Parc & Réorganisation Autonome (« Une prise de plus, hop ! » / « Tour HS -> Reprise autonome »)
+La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États Miroirs `MQTT Retained`** ouvre la voie à un réseau auto-cicatrisant :
+1. **Ajout fluide (« Une de plus, hop ») :**
+   * Une nouvelle prise SEM6000 branchée n'importe où est immédiatement détectée en passif par les Radars des Tours à portée, chacune publiant le `RSSI (dBm)` auquel elle la reçoit $\rightarrow$ affectation naturelle (assistée ou automatique) à la Tour offrant le meilleur bilan radio.
+2. **Failover Autonome sur Chute d'une Tour (`Tour HS -> Réorganisation autonome`) :**
+   * Si `tower-1` passe `offline` (LWT MQTT) et le reste au-delà d'un délai de grâce anti-micro-coupure Wi-Fi (ex. `2 à 3 minutes`) :
+     * Soit la **`tower-secours`** (si sous tension en veille), soit la **Tour active survivante (`tower-2`)** consulte la matrice de scan passif des prises orphelines de `tower-1` qu'elle capte au-dessus du **plancher d'éligibilité radio de `-90 dBm`** *(validé expérimentalement lors d'`exp_27` le `2026-12-09` : au-dessus de `-90 dBm`, réception continue à `Âge = 0s` > 20 000 trames garantissant la fiabilité GATT ; en dessous de `-90 dBm` [-97 à -100 dBm], réception sporadique impropre au GATT -> signaler la prise comme « Entendue hors portée fiable » sans l'adopter automatiquement)*,
+     * Hydrate instantanément leur état exact (`perpetualIndexWh`, `last0400`, `lastH23`, `lastEpoch`, `anomaly`) depuis les topics `sem6000/posts/<post_id>/mirror` (`Retained`),
+     * Et **prend automatiquement le relais de leur scrutation** (sans perte d'index ni trou dans Domoticz !), avant de restituer proprement le secteur à `tower-1` lorsque celle-ci revient en ligne !
+   * *Garde-fou critique à concevoir le moment venu (Anti-Split-Brain) :* Mécanisme de bail / jeton de propriété dans MQTT (`owner_tower` + `lease_epoch`) garantissant que deux Tours ne scrutent jamais simultanément la même prise lors d'un retour réseau instable.
+
+---
+
+### BKL-008 — Bootstrap « Zéro Config » (UID Matériel Immuable, Double Wi-Fi, `mDNS` Avahi & Lexique Sobre)
+
+* **Statut :** `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-08`) :**
+  * `SEM6000Device` : **`v0.4.1`** | `ManagedSEM6000` : **`v0.2.1`** | `SEMControlTower` : **`v0.2.0`** (refactorisée avec le lexique technique sobre).
+  * Infrastructure RPi 4 opérationnelle : **`Domoticz v2026.3 (build 18349)`** connecté en local à **`Mosquitto`** (`127.0.0.1:1883`) via **`MQTT Auto Discovery Client Gateway with LAN interface`** + annonce réseau **`avahi-daemon`** (`_sem6000-mqtt._tcp` sur port `1883`).
+
+#### Décisions Architecturales Scellées (Points 1, 2 & 3 du `2026-12-08`)
+1. **Standardisation du Lexique Technique (Lisibilité Open-Source) :**
+   * Conservation du nom de classe `SEMControlTower`, mais remplacement intégral du vocabulaire imagé interne par les termes standards BLE/systèmes : **Pool de prises gérées** (`ManagedPlugSlot`), **Prises hors pool / non assignées** (`TowerUnassignedPlug`), **Canal BLE** (`BleChannel`), **Session GATT** (`TowerSessionReason`, `gattSessionCount`), **Scan passif BLE** (`startPassiveScan`, écoute passive `0 % TX` type sonar).
+2. **Politique de Paramétrage Domoticz vs MQTT :**
+   * Pas d'usage généralisé des *Variables Utilisateur* Domoticz (réservées à l'exceptionnel car non poussées nativement sur MQTT sans script `dzVents`).
+   * **Réglages opérationnels directs :** exposés via les composants natifs bidirectionnels **`MQTT Auto Discovery`** de Domoticz `v2026.3` (`select` pour les modes, `number` pour les consignes numériques telles que la période de scrutation ou $P_{\max}$).
+   * **Configurations riches / structurées :** portées par un topic JSON **`Retained`** par équipement (`sem6000/towers/<uid>/config` et `sem6000/posts/<uid>/config`), lisible/éditable directement sur le broker.
+3. **UID Technique Immuable vs Nom Humain Affiché :**
+   * Chaque équipement génère automatiquement un identifiant technique unique invariant dérivé du matériel (ex. `sem_tower_XXXXXX` depuis l'eFuse MAC de l'ESP32-S3).
+   * Au **bootstrap initial**, cet UID sert de nom affichable par défaut dans Domoticz (`SEMControlTower [XXXXXX]`). Dès qu'un `friendly_name` (ex. `"Tour Bureau"`) est fourni dans `config`, l'étiquette humaine remplace le nom affiché tandis que l'UID reste la **clé interne permanente (`unique_id`)**, préservant l'historique Domoticz à travers tout renommage.
+4. **Résilience Réseau (Double Wi-Fi NVS + Auto-Découverte Broker `mDNS`) :**
+   * **Double couple Wi-Fi (`Primaire` + `Secondaire`)** persisté en NVS locale et sélectionnable par scan rapide au boot ; modifiable à distance via `config` (permettant de pré-charger une nouvelle Box ou une rotation de mot de passe Wi-Fi sans accès USB, sans jamais republier les secrets en clair).
+   * **Découverte sans IP codée en dur :** Résolution `mDNS / DNS-SD` (`_sem6000-mqtt._tcp`) vers `avahi-daemon` sur le RPi 4, doublée d'un cache NVS (`last_mqtt_ip`) en repli.
+
+---
+
+### BKL-009 — Sélection Multi-Interfaces du Serveur MQTT (`Ethernet` vs `Wi-Fi`), Portabilité & Bascule `SEMControlTower`
+
+* **Statut :** `IDÉE / RÉFLEXION`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-09`) :**
+  * `SEM6000Device` : **`v0.4.1`** | `ManagedSEM6000` : **`v0.2.1`** | `SEMControlTower` : **`v0.2.0`** | `SEMTowerMqttNode` : **`v0.1.0`** (client `<mqtt_client.h>` et résolution `<mdns.h>` natifs ESP-IDF, validés en endurance 46 min dans `exp_27` avec `Heap libre = 141.0 Ko` strictement stable sur >107 000 trames BLE).
+  * Serveur hôte actuel : **Raspberry Pi 4** sous Raspberry Pi OS (*Bookworm*, `NetworkManager` actif), raccordé simultanément au même sous-réseau LAN `192.168.2.0/24` par **Ethernet Gigabit (`eth0 = .38`)** et par **Wi-Fi (`wlan0 = .58`, éloigné de la box)**, hébergeant `Mosquitto` (`0.0.0.0:1883`), `avahi-daemon` et `Domoticz v2026.3 (build 18349)`.
+
+#### 1. Constat Terrain & Problématique (`exp_27` du `2026-12-09`)
+* Par défaut, `avahi-daemon` annonce `_sem6000-mqtt._tcp` sur toutes les interfaces actives du RPi 4 (IPv4 et IPv6, `eth0` et `wlan0`).
+* Dans `SEMTowerMqttNode v0.1.0`, `discoverMqttBrokerMdns()` retient la **première adresse IPv4 non nulle** rencontrée dans la réponse `mdns_query_ptr()`. Lors du test `exp_27`, la Tour a ainsi accroché `192.168.2.58:1883` (`wlan0`).
+* **Impact physique :** Bien que la liaison fonctionne, le flux emprunte un **double saut Wi-Fi** (`Tour -> Wi-Fi -> Box -> Wi-Fi lointain -> RPi 4`) au lieu du chemin optimal (`Tour -> Wi-Fi -> Box -> Ethernet Gigabit .38 -> RPi 4`), tout en souhaitant **conserver le Wi-Fi `.58` en second choix de secours** si le câble RJ45 du RPi 4 venait à être débranché.
+
+#### 2. Pistes Techniques Explorées en Séance
+1. **Piste A — Enrichissement DNS-SD côté hôte + Sonde TCP côté Tour :**
+   * Restreindre le service Avahi à `protocol="ipv4"` et publier l'ordre de préférence via des enregistrements standards `<txt-record>` (`pref_ip=@IP(eth0)`, `backup_ip=@IP(wlan0)`), générés dynamiquement par un hook `NetworkManager-dispatcher`, complétés par un réglage noyau Linux anti-*ARP Flux* (`arp_ignore=1`, `arp_announce=2`).
+   * Côté `SEMTowerMqttNode`, trier les candidats (`pref_ip`, puis `backup_ip` / enregistrements `A`), tester l'ouverture TCP `:1883` (`timeout ~800 ms`), basculer automatiquement sur le second choix en cas de perte prolongée (`> 30 s`, *Failover*), et revenir périodiquement sur `pref_ip` lorsqu'elle redevient joignable (*Failback*).
+2. **Piste B — Approches Alternatives Non-Intrusives pour l'OS Hôte (à étudier pour la portabilité) :**
+   * Permettre de surcharger optionnellement dans la configuration MQTT/NVS des Tours une liste ordonnée `broker_hosts: ["192.168.2.38", "192.168.2.58"]` issue d'un message de configuration global du parc (`sem6000/network/config` Retained), **zéro modification Linux requise** sur le serveur !
+   * Ou évaluer côté ESP32 toutes les adresses IPv4 `A` retournées par `mdns_query_ptr()` sans toucher à l'OS hôte.
+
+#### 3. Motifs du Report Volontaire & Critères à Vérifier Avant Implémentation
+* **Priorité mesurée :** Optimisation non bloquante (le canal MQTT actuel est stable à 100 % pour qualifier fonctionnellement la Tour et les prises).
+* **Maîtrise opérationnelle & Réversibilité Linux :** Éviter d'empiler à la hâte des configurations système bas niveau (`sysctl` ARP, scripts root dans `/etc/NetworkManager/dispatcher.d/`) dont la maintenance, le diagnostic ou la désinstallation propre ne seraient pas triviaux.
+* **Portabilité multi-utilisateurs / multi-matériels :** Avant de trancher, vérifier le comportement sur des hébergements variés de Mosquitto/Domoticz (noms d'interfaces Linux prédictibles `end0` / `enp3s0` / `wlan0`, conteneurs Docker en mode `bridge` ou `host`, NAS Synology/QNAP, VM Proxmox/Freebox, serveur monocarte Ethernet seul).
+
+
+

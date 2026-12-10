@@ -6,11 +6,13 @@
 
 ---
 
-## 1. Référence Technique Unique (SSOT)
-La spécification technique complète (détail du protocole BLE SEM6000, structure des trames, registres d'historiques, logique de calcul d'énergie et intégration Domoticz) est consignée dans :
-👉 `docs/architecture.md`
-
-Consulter systématiquement ce document pour toute implémentation ou ajustement d'algorithme.
+## 1. Références du Projet (SSOT & Backlog)
+* **Spécification Technique Unique (SSOT) :** Toute la connaissance validée et scellée (détail du protocole BLE SEM6000, structure des trames, registres d'historiques, logique de calcul d'énergie et intégration Domoticz) est consignée dans :
+  👉 `docs/architecture.md`
+  *(À consulter systématiquement avant toute implémentation ou ajustement d'algorithme).*
+* **Backlog Produit, Services & Points d'Ancrage :** Les idées de services futurs, scénarios de cycle de vie en maturation et évolutions différées sont consignés avec leur **date et leur contexte technique d'époque** (versions des composants au moment de la réflexion) dans :
+  👉 `docs/backlog.md`
+  *(À consulter lors de la conception des Couches 2 et 3 pour préserver l'ouverture architecturale, et à enrichir systématiquement avec le cartouche de contexte à chaque nouvelle idée).*
 
 ---
 
@@ -27,11 +29,11 @@ Consulter systématiquement ce document pour toute implémentation ou ajustement
 ## 3. Découpage en 3 Couches (Vue d'ensemble)
 * **Couche 1 : Pilote BLE pur (`lib/SEM600Device/SEM6000Device.h/.cpp`)**
   * Encapsulation GATT/NimBLE bas niveau.
-  * *Règle :* Pilote scellé et validé en **v0.4.0 ("La Grande Réunification : HW 2.0 & HW 3.0")** — support bi-génération transparent (`HW 2.0 / FW 1.24` et `HW 3.0 / FW 1.30`). Préserver et ne pas altérer.
+  * *Règle :* Pilote scellé et validé en **v0.4.1 ("La Grande Réunification : HW 2.0 & HW 3.0")** — support bi-génération transparent (`HW 2.0 / FW 1.24` et `HW 3.0 / FW 1.30`). Préserver et ne pas altérer.
 * **Couche 2 : Machine à états & Index Perpétuel (`src/ManagedSEM6000.h/.cpp`)**
   * Encapsule `SEM6000Device`. Gère la détection de coupure secteur, la remise à l'heure NTP et la continuité de l'index perpétuel en mémoire non volatile (`Preferences` / NVS).
-* **Couche 3 : Ordonnanceur & Réseau (`src/SEM6000Manager.h/.cpp` et `src/main.cpp`)**
-  * Gestionnaire de parc multi-prises (accès BLE séquentiels), synchronisation NTP, connexion Wi-Fi et client Domoticz.
+* **Couche 3 : Tour de Contrôle Locale & Réseau (`src/SEMControlTower.h/.cpp` et `src/main.cpp`)**
+  * Tour de contrôle du secteur local de prises (accès BLE séquentiels, fonction radar, priorités `ZONE_GRISE`), synchronisation NTP, connexion Wi-Fi et liaison MQTT / Domoticz.
 
 ---
 
@@ -41,7 +43,7 @@ Consulter systématiquement ce document pour toute implémentation ou ajustement
 * **Séquencement radio BLE :** Ne jamais lancer d'opérations BLE concurrentes sur plusieurs prises simultanément ; toujours sérialiser les connexions.
 * **Code non-bloquant :** Bannir les boucles d'attente bloquantes (`delay()`) pouvant perturber les tâches système ou déclencher le chien de garde (Watchdog ESP32).
 * **Traçabilité & Archivage des Versions de `SEM6000Device` :**
-  * **Mention d'en-tête obligatoire (`@requires`) :** Tout programme, test d'expérimentation (`experiments/exp_*.cpp`) ou couche logicielle (`ManagedSEM6000`, `SEM6000Manager`, `main.cpp`) s'appuyant sur la librairie `SEM6000Device` doit mentionner explicitement dans son cartouche d'en-tête le numéro de version de la librairie requis pour son fonctionnement optimal (ex. `@requires SEM6000Device >= v0.4.0`), appuyé par les constantes `SEM6000_DEVICE_VERSION_STR` / `SEM6000_DEVICE_VERSION_HEX`.
+  * **Mention d'en-tête obligatoire (`@requires`) :** Tout programme, test d'expérimentation (`experiments/exp_*.cpp`) ou couche logicielle (`ManagedSEM6000`, `SEMControlTower`, `main.cpp`) s'appuyant sur la librairie `SEM6000Device` doit mentionner explicitement dans son cartouche d'en-tête le numéro de version de la librairie requis pour son fonctionnement optimal (ex. `@requires SEM6000Device >= v0.4.1`), appuyé par les constantes `SEM6000_DEVICE_VERSION_STR` / `SEM6000_DEVICE_VERSION_HEX`.
   * **Archivage systématique des versions :** Chaque version jalon de `SEM6000Device.h` et `SEM6000Device.cpp` doit être archivée à l'identique dans `archives/SEM6000Device/vX.Y.Z/` (hors des répertoires `lib/` et `src/` scrutés par PlatformIO) afin de permettre à tout moment la consultation, la comparaison ou la réexécution de travaux réalisés sur une version antérieure.
 
 ---

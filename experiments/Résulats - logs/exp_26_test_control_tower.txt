@@ -1,0 +1,57 @@
+========================================================================================================================
+ 🗼 TOUR DE CONTRÔLE EN SERVICE — SEMControlTower v0.1.0 | Période nominale = 30 s | Seuil silence Radar = 8 s
+ 💡 Commandes Cockpit : [R]=Écran Radar complet | [P]=Poll immédiat | [I]=Période (15s/30s/60s)
+                        [1]=Toggle Relais VÉLO  | [2]=Toggle Relais THÉOULE | [K]=Pause & Bilan Radar
+========================================================================================================================
+
+  [2026-12-06 13:03:04] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=94:a9:a8:18:db:e5 | Gén=HW 2.0 | Signal=-83 dBm (écoute 100% passive)
+  [2026-12-06 13:03:04] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=a3:00:00:00:40:59 | Gén=HW 3.0 | Signal=-97 dBm (écoute 100% passive)
+  [2026-12-06 13:03:04] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=b0:b1:13:6c:0c:ba | Gén=HW 2.0 | Signal=-97 dBm (écoute 100% passive)
+  [2026-12-06 13:03:06] 🔇 [COUPE-CIRCUIT RADAR] VELO (HW 3.0)     (a3:00:00:00:45:25) muette depuis > 8s -> Approche annulée en 0 ms (5000 ms de piste épargnés !)
+  [2026-12-06 13:03:08] 🔇 [COUPE-CIRCUIT RADAR] THEOULE (HW 2.0)  (94:a9:a8:1a:37:0c) muette depuis > 8s -> Approche annulée en 0 ms (5000 ms de piste épargnés !)
+
+  [2026-12-06 13:08:54] ⚡ [RADAR — RETOUR SECTEUR DÉTECTÉ !] THEOULE (HW 2.0)  (94:a9:a8:1a:37:0c, -84 dBm) vient de réapparaître -> Approche PRIO 3 engagée !
+  [2026-12-06 13:09:00] ✈️ [⚡PRIO3_WAKE 5733ms] THEOULE (HW 2.0)  |  -84dBm | ON  |    0.0 W (  0V) | H22/23=  0/  0 | PERP=   204 Wh (+0) | RATTRAPAGE  | ⚡1erBip->Sync=6110ms
+  [2026-12-06 13:09:21] ✈️ [VOL_REGULIER 5768ms] THEOULE (HW 2.0)  |  -85dBm | ON  |    1.9 W (224V) | H22/23=  0/  0 | PERP=   204 Wh (+0) | NOMINAL    
+
+  --- [13:24:42] Fermeture de l'application Voltcraft sur le smartphone (qui tenait connectées Vélo ET Chambre Cédric) ---
+  [2026-12-06 13:24:41] ✈️ [VOL_REGULIER 4869ms] THEOULE (HW 2.0)  |  -83dBm | ON  |    2.1 W (230V) | H22/23=  0/  0 | PERP=   204 Wh (+0) | NOMINAL    
+  [2026-12-06 13:24:42] ⚡ [RADAR — RETOUR SECTEUR DÉTECTÉ !] VELO (HW 3.0)     (a3:00:00:00:45:25, -81 dBm) vient de réapparaître -> Approche PRIO 3 engagée !
+  [2026-12-06 13:24:42] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=b0:b1:13:6b:43:f0 | Gén=HW 2.0 | Signal=-78 dBm (écoute 100% passive)
+  [2026-12-06 13:24:46] ✈️ [⚡PRIO3_WAKE 3961ms] VELO (HW 3.0)     |  -76dBm | ON  |    3.1 W (231V) | H22/23=  0/  0 | PERP= 34507 Wh (+0) | ⚠️ARBITRAGE | ⚡1erBip->Sync=4344ms
+  [2026-12-06 13:25:01] ✈️ [VOL_REGULIER 4862ms] THEOULE (HW 2.0)  |  -84dBm | ON  |    2.0 W (226V) | H22/23=  0/  0 | PERP=   204 Wh (+0) | NOMINAL    
+  [2026-12-06 13:25:05] ✈️ [VOL_REGULIER 3761ms] VELO (HW 3.0)     |  -81dBm | ON  |    2.9 W (225V) | H22/23=  0/  0 | PERP= 34507 Wh (+0) | NOMINAL 
+
+
+========================================================================================================================
+=== TIR PARTIE 2 — Validation SEMControlTower v0.1.1 + ManagedSEM6000 v0.2.1 (Acquittement NVS + Coupure/Réveil) ===
+========================================================================================================================
+
+>>> ▶️ Démarrage validé (Bouton BOOT) !
+
+  ==================================================================================================
+  💾 ÉTAT PERSISTANT NVS DE L'ESCADRILLE — ManagedSEM6000 v0.2.1
+  --------------------------------------------------------------------------------------------------
+  Prise             | Namespace  | Init | Index Perpétuel NVS | Dernier 0x0400 | Dernier H23 | Drapeau Alerte
+  ------------------+------------+------+---------------------+----------------+-------------+---------------
+  VELO (HW 3.0)     | sem_004525 | OUI  |            34507 Wh |           0 Wh |        0 Wh | 🚩 LEVÉ (anomaly=true)
+  THEOULE (HW 2.0)  | sem_1a370c | OUI  |              204 Wh |           0 Wh |        0 Wh | ✅ non
+  ==================================================================================================
+
+  ✅ 1 drapeau(x) d'anomalie acquitté(s) et sauvegardé(s) en NVS (index perpétuel conservé) !
+
+  [2026-12-06 17:19:45] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=94:a9:a8:18:db:e5 | Gén=HW 2.0 | Signal=-90 dBm (écoute 100% passive)
+  [2026-12-06 17:19:45] 🎯 [RADAR — CIBLE FURTIVE DÉBUSQUÉE !] MAC=b0:b1:13:6b:43:f0 | Gén=HW 2.0 | Signal=-87 dBm (écoute 100% passive)
+  [2026-12-06 17:19:51] ✈️ [VOL_REGULIER 3860ms] VELO (HW 3.0)     |  -84dBm | ON  |    2.8 W (226V) | H22/23=  2/  0 | PERP= 34515 Wh (+8) | RATTRAPAGE 
+  [2026-12-06 17:19:56] ✈️ [VOL_REGULIER 5406ms] THEOULE (HW 2.0)  |  -86dBm | ON  |    2.1 W (227V) | H22/23=  2/  0 | PERP=   211 Wh (+7) | RATTRAPAGE 
+  [2026-12-06 17:20:59] ✈️ [VOL_REGULIER 3918ms] VELO (HW 3.0)     |  -81dBm | ON  |    2.9 W (227V) | H22/23=  2/  1 | PERP= 34516 Wh (+1) | NOMINAL    
+
+  --- Coupure amont de Théoule via Vélo OFF puis rallumage Vélo ON ---
+  [2026-12-06 17:29:25] ⚠️ [PISTE VOL_REGULIER] THEOULE (HW 2.0)  | Échec GATT (10502 ms, RSSI radar=-89 dBm)
+  [2026-12-06 17:29:29] ✈️ [VOL_REGULIER 3879ms] VELO (HW 3.0)     |  -79dBm | OFF |    0.0 W (224V) | H22/23=  2/  1 | PERP= 34516 Wh (+0) | NOMINAL    
+  [2026-12-06 17:29:55] 🔇 [COUPE-CIRCUIT RADAR] THEOULE (HW 2.0)  (94:a9:a8:1a:37:0c) muette depuis > 8s -> Approche annulée en 0 ms (5000 ms de piste épargnés !)
+  [2026-12-06 17:30:03] ✈️ [VOL_REGULIER 4271ms] VELO (HW 3.0)     |  -82dBm | OFF |    0.0 W (226V) | H22/23=  2/  1 | PERP= 34516 Wh (+0) | NOMINAL    
+  [2026-12-06 17:30:09] ⚡ [RADAR — RETOUR SECTEUR DÉTECTÉ !] THEOULE (HW 2.0)  (94:a9:a8:1a:37:0c, -90 dBm) vient de réapparaître -> Approche PRIO 3 engagée !
+  [2026-12-06 17:30:15] ✈️ [⚡PRIO3_WAKE 5144ms] THEOULE (HW 2.0)  |  -89dBm | ON  |    0.0 W (  0V) | H22/23=  2/  0 | PERP=   211 Wh (+0) | NOMINAL     | ⚡1erBip->Sync=6371ms
+  [2026-12-06 17:30:37] ✈️ [VOL_REGULIER 4015ms] VELO (HW 3.0)     |  -79dBm | ON  |    2.8 W (224V) | H22/23=  2/  1 | PERP= 34516 Wh (+0) | NOMINAL    
+  [2026-12-06 17:30:50] ✈️ [VOL_REGULIER 4967ms] THEOULE (HW 2.0)  |  -88dBm | ON  |    2.0 W (225V) | H22/23=  2/  0 | PERP=   211 Wh (+0) | NOMINAL    

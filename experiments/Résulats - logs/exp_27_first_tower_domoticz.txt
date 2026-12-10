@@ -1,0 +1,59 @@
+==============================================================================================================
+EXPÉRIENCE 27 — QUALIFICATION COMPLÈTE PREMIÈRE TOUR AUTONOME (« NUE », 0 PRISE AU POOL) DANS DOMOTICZ v2026.3
+Date : 2026-12-09 & 2026-12-10
+Matériel : ESP32-S3 DevKitC-1 (UID auto-généré : sem_tower_a33a38 -> baptisé "SEMTower ETAGE")
+Serveur  : Raspberry Pi 4 (Bookworm) — Mosquitto 1883 + avahi-daemon (_sem6000-mqtt._tcp) + Domoticz v2026.3 (build 18349)
+Versions : SEM6000Device v0.4.1 | ManagedSEM6000 v0.2.1 | SEMControlTower v0.2.0 | SEMTowerMqttNode v0.1.0 -> v0.1.1
+==============================================================================================================
+
+1. SYNTHÈSE DES VALIDATIONS OPÉRATIONNELLES
+--------------------------------------------------------------------------------------------------------------
+- [OK] Découverte automatique du broker MQTT par mDNS (<mdns.h> natif ESP-IDF -> 192.168.2.58:1883 via Avahi).
+- [OK] Génération UID matériel immuable : sem_tower_a33a38 (nom bootstrap "SEMControlTower [A33A38]").
+- [OK] Baptême à chaud via MQTT Explorer sur sem6000/towers/sem_tower_a33a38/config :
+       {"friendly_name": "SEMTower ETAGE"} -> persisté en NVS sans coupure BLE ni perte d'historique Domoticz.
+- [OK] Stabilité mémoire longue durée (> 25 heures continues, > 107 000 trames BLE dès les 46 premières minutes) :
+       Free Heap strictement stable (141.0 Ko sur 33 rapports consécutifs le 09/12, 140.4 Ko le 10/12 à 15:57).
+- [OK] Pilotage bidirectionnel depuis Domoticz :
+       * Sélecteur Mode : Nominal -> Pause_BLE_15m (décompte TTL 896s..424s dans Scan Passif BLE) -> Nominal.
+       * Consigne numérique (Matériel -> Réglages) : Periode poll prises réglée de 30 s à 45 s (persistée en NVS).
+- [OK] Double profil Wi-Fi NVS via cmd/wifi : wifi_secondary_configured passé de false à true sans fuite de secret.
+- [OK] Testament LWT (Last Will & Testament) sur coupure sèche USB :
+       Extinction automatique du voyant Statut dans Domoticz après ~15-20 s, réallumage automatique au rebranchement.
+- [OK] Particularités Domoticz v2026.3 (MQTTAutoDiscover.cpp) identifiées et intégrées en v0.1.1 :
+       1) Ligne 3410 de MQTTAutoDiscover.cpp rejette l'unité exacte "dBm" (sensible à la casse) -> parade "dbm"
+          sur unique_id *_wifi_signal validée (-72 dbm avec courbe historique).
+       2) Rappel de "online" post-Auto-Discovery pour garantir l'état On dès le tout premier boot d'une Tour neuve.
+       3) Libellé explicite "Periode poll prises" pour distinguer la scrutation GATT du pool du heartbeat Tour (20 s).
+
+2. CARTOGRAPHIE RADIO PASSIVE DE LA MAISON DEPUIS "SEMTower ETAGE" (09/12/2026 15:49:36 — 107 430 trames BLE)
+--------------------------------------------------------------------------------------------------------------
+  #01 | Chambre Cédric | MAC=b0:b1:13:6b:43:f0 | HW 2.0 [01 18] | moy  -77.8 dBm | Annonces= 24803 | Âge=0s   [ZONE ÉTAGE]
+  #02 | Vélo           | MAC=a3:00:00:00:45:25 | HW 3.0 [00 00] | moy  -79.1 dBm | Annonces= 12531 | Âge=0s   [ZONE ÉTAGE]
+  #03 | Théoule        | MAC=94:a9:a8:1a:37:0c | HW 2.0 [01 18] | moy  -82.8 dBm | Annonces= 24145 | Âge=0s   [ZONE ÉTAGE]
+  #04 | Lave-Vaisselle | MAC=94:a9:a8:18:db:e5 | HW 2.0 [01 18] | moy  -88.9 dBm | Annonces= 23265 | Âge=0s   [LIMITE / RDC]
+  #05 | Salon          | MAC=b0:b1:13:6c:0c:ba | HW 2.0 [01 18] | moy  -97.8 dBm | Annonces=    42 | Âge=794s [HORS PORTÉE GATT -> RDC]
+  #06 | Sèche-linge    | MAC=a3:00:00:00:40:59 | HW 3.0 [00 00] | moy  -99.0 dBm | Annonces=   311 | Âge=4s   [HORS PORTÉE GATT -> RDC]
+  #07 | Lave-linge     | MAC=a3:00:00:00:47:93 | HW 3.0 [00 00] | moy  -99.3 dBm | Annonces=     3 | Âge=1960s[HORS PORTÉE GATT -> RDC]
+  -> Enseignement radio : Cadence Advertising HW 3.0 (~5 Hz) = moitié de HW 2.0 (~10 Hz) ; seuil minimal
+     recommandé pour adoption GATT automatique d'une prise orpheline fixé à -90 dBm (consigné dans BKL-007).
+
+3. EXTRAIT DE TRACE CONSOLE (2026-12-09 15:28 -> 15:49)
+--------------------------------------------------------------------------------------------------------------
+  [CONFIG MQTT] Nouveau nom d'affichage appliqué : "SEMTower ETAGE" (UID interne inchangé : sem_tower_a33a38)
+
+  ==============================================================================================================
+  🗼 ÉTAT TOUR DE CONTRÔLE [2026-12-09 15:49:36] — UID=sem_tower_a33a38 | Nom="SEMTower ETAGE"
+     Wi-Fi  : 🟢 CONNECTÉ ("Morbret_5G", IP=192.168.2.34, -69 dBm, Wi-Fi2=non configuré)
+     MQTT   : 🟢 CONNECTÉ -> Broker 192.168.2.58:1883 | Heap libre = 141.0 Ko
+     Mode   : Nominal         (Pause rest.=0s) | Période Poll = 30 s | Seuil Silence Adv = 8 s
+     Scan   : 🟢 PASSIF ACTIF (0% TX) | Trames BLE=107430 | Trames SEM6000=85100 | Pool=0 prise(s)
+  ==============================================================================================================
+
+4. EXTRAIT HISTORIQUE WIDGET TEXTE DOMOTICZ (2026-12-10 16:09 -> 16:36)
+--------------------------------------------------------------------------------------------------------------
+  2026-12-10 16:36:58  Mode: Nominal | Pool: 0/0 | Hors pool: 7 SEM6000 (5 en ligne, max -69 dBm)
+  2026-12-10 16:30:01  Mode: Nominal | Pool: 0/0 | Hors pool: 7 SEM6000 (6 en ligne, max -70 dBm)
+  2026-12-10 16:28:57  PAUSE BLE (424s rest.) | Pool: 0/0 | Hors pool: 7 SEM6000 (6 actives)
+  2026-12-10 16:21:01  PAUSE BLE (896s rest.) | Pool: 0/0 | Hors pool: 7 SEM6000 (5 actives)
+  2026-12-10 16:19:57  Mode: Nominal | Pool: 0/0 | Hors pool: 7 SEM6000 (7 en ligne, max -73 dBm)
