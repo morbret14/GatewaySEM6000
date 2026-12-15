@@ -31,6 +31,7 @@ Ce document constitue la **mémoire vivante et horodatée des idées, scénarios
 | **[BKL-007](#bkl-007--supervision--pilotage-des-semcontroltower-dans-domoticz--failover-autonome-multi-tours)** | Supervision & Pilotage des `SEMControlTower` dans Domoticz + Réorganisation autonome Multi-Tours (Tour HS / Ajout à chaud) | Architecture Réseau & Haute Dispo | `IDÉE / RÉFLEXION` | 2026-12-07 |
 | **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
 | **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IDÉE / RÉFLEXION` | 2026-12-09 |
+| **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-15 |
 
 ---
 
@@ -281,6 +282,22 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 * **Priorité mesurée :** Optimisation non bloquante (le canal MQTT actuel est stable à 100 % pour qualifier fonctionnellement la Tour et les prises).
 * **Maîtrise opérationnelle & Réversibilité Linux :** Éviter d'empiler à la hâte des configurations système bas niveau (`sysctl` ARP, scripts root dans `/etc/NetworkManager/dispatcher.d/`) dont la maintenance, le diagnostic ou la désinstallation propre ne seraient pas triviaux.
 * **Portabilité multi-utilisateurs / multi-matériels :** Avant de trancher, vérifier le comportement sur des hébergements variés de Mosquitto/Domoticz (noms d'interfaces Linux prédictibles `end0` / `enp3s0` / `wlan0`, conteneurs Docker en mode `bridge` ou `host`, NAS Synology/QNAP, VM Proxmox/Freebox, serveur monocarte Ethernet seul).
+
+---
+
+### BKL-010 — Console Web `SEMNetworkController` & Gouvernance MQTT à 4 Piliers
+
+* **Statut :** `PRÊTE À SPÉCIFIER / CODER` *(Jalon 1 en cours d'implémentation dans `webapp/`)*
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-15`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.1` | `SEMControlTower v0.2.0` | `SEMTowerMqttNode v0.1.1` (en fonctionnement continu stable depuis 5 jours sur `SEMTower ETAGE`).
+  * Spécification complète consignée dans `docs/web_console_architecture.md`.
+
+#### Synthèse des Décisions Architecturales Validées
+1. **Console Web métier autonome (`webapp/`, Python `FastAPI` + `paho-mqtt` + `SQLite` + Frontend ES6 « Zéro-Build »)** connectée à Mosquitto comme source de vérité temps réel, laissant Domoticz épuré (dédié aux usages domotiques : kWh, Watts, ON/OFF).
+2. **Séparation explicite des 4 Piliers :** État Observé (`passive_scan` / `radio_matrix`), Politiques de l'administrateur (`policies/global`), Recommandations explicables (`recommendations/<id>`) et Décisions traçables & réversibles (`decisions/assignments/<plug_uid>`).
+3. **Paramétrage matériel interne des prises (`hardware_config`) :** Pilotage de l'anneau LED (`setLedRing`), de $P_{\max}$ et de la politique tarifaire avec défaut adapté à la réforme française à 2 plages HC (**option Heures Creuses désactivée par défaut + tarif pivot `0,10 €/kWh`**).
+4. **Trajectoire en 4 Jalons :** Jalon 1 (Matrice Sonar + Flotte & Paramétrage Tours + Socle Politiques), Jalon 2 (Affectation GATT dynamique & Handover atomique en 3 temps), Jalon 3 (Recommandations explicables & Rollback), Jalon 4 (Autonomie graduée `AUTO_EXECUTE` & Arbitrage `HOLD_DOMOTICZ`).
+
 
 
 

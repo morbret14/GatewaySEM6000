@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
+  <link rel="stylesheet" href="/static/styles.css?v=0.1.2" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon">🗼</span>
+      <div>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.1.2</span></h1>
+        <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
+      </div>
+    </div>
+    <div class="status-cluster">
+      <div id="mqttBadge" class="conn-badge offline">MQTT : connexion…</div>
+      <div id="sseBadge" class="conn-badge offline">Flux Temps Réel : attente…</div>
+    </div>
+  </header>
+
+  <section class="kpi-strip">
+    <div class="kpi-card">
+      <span class="kpi-label">1. État Observé — Tours</span>
+      <strong id="kpiTowers">0 / 0</strong>
+      <small id="kpiTowersSub">Aucune tour détectée</small>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">1. État Observé — Prises SEM6000</span>
+      <strong id="kpiPlugs">0</strong>
+      <small id="kpiPlugsSub">0 gérée · 0 découverte · 0 hors périmètre</small>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">3. Recommandations Ouvertes</span>
+      <strong id="kpiRecs">0</strong>
+      <small id="kpiRecsSub">Aucune action en attente</small>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">2 &amp; 4. Politique &amp; Seuil GATT</span>
+      <strong id="kpiPolicy">-90 dBm</strong>
+      <small id="kpiPolicySub">Hystérésis +8 dB · Max 6 prises/Tour</small>
+    </div>
+  </section>
+
+  <nav class="tabs-bar">
+    <button class="tab-btn active" data-tab="tab-matrix">📡 Matrice Radio &amp; Prises</button>
+    <button class="tab-btn" data-tab="tab-towers">🗼 Flotte des Tours &amp; Paramétrage</button>
+    <button class="tab-btn" data-tab="tab-governance">🧭 Recommandations <span id="recTabCount" class="badge-count hidden">0</span></button>
+    <button class="tab-btn" data-tab="tab-policies">⚖️ Politiques &amp; Journal d'Audit</button>
+  </nav>
+
+  <main class="container">
+    <!-- ONGLET 1 : MATRICE RADIO CROISÉE & DÉCOUVERTE DES PRISES -->
+    <section id="tab-matrix" class="tab-panel active">
+      <div class="panel-header">
+        <div>
+          <h2>Matrice Sonar Multi-Tours (État Observé &times; Décisions Actives)</h2>
+          <p class="muted">
+            Croisement en direct des annonces BLE passives (0 % TX) reçues par chaque Tour. Cliquez sur une prise ou une cellule pour inspecter le score d'affinité <code>/100</code>, l'historique RSSI et ses réglages matériels.
+          </p>
+        </div>
+        <div class="toolbar-actions">
+          <div class="filter-group" id="plugFilterGroup">
+            <button class="chip active" data-filter="ALL">Toutes</button>
+            <button class="chip" data-filter="MANAGED">🟢 Gérées</button>
+            <button class="chip" data-filter="DISCOVERED">🔵 Découvertes</button>
+            <button class="chip" data-filter="IGNORED">⚪ Hors périmètre</button>
+          </div>
+          <button id="btnSeedNames" class="btn btn-secondary" title="Associe les noms du fichier docs/SEM6000 - adresses MAC de mes equipements.txt aux prises non baptisées">
+            ✨ Pré-remplir noms connus
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrapper">
+        <table class="matrix-table" id="matrixTable">
+          <thead id="matrixHead"></thead>
+          <tbody id="matrixBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ONGLET 2 : FLOTTE DES TOURS & PARAMÉTRAGE DIRECT MQTT -->
+    <section id="tab-towers" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Flotte des Tours ESP32-S3 &amp; Paramétrage MQTT</h2>
+          <p class="muted">
+            Administration directe de chaque <code>SEMControlTower</code> (nom, cadence BLE du pool, seuil silence, modes opératoires et double profil Wi-Fi NVS sans exposition des secrets).
+          </p>
+        </div>
+      </div>
+      <div id="towersGrid" class="towers-grid"></div>
+    </section>
+
+    <!-- ONGLET 3 : BOÎTE DE GOUVERNANCE & RECOMMANDATIONS EXPLICABLES -->
+    <section id="tab-governance" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Boîte de Gouvernance &amp; Recommandations Explicables</h2>
+          <p class="muted">
+            « Le réseau doit pouvoir prendre des décisions seul, mais il doit toujours être capable d'expliquer ses décisions à un humain et de lui laisser le dernier mot. »
+          </p>
+        </div>
+      </div>
+      <div id="recommendationsList" class="recs-list"></div>
+    </section>
+
+    <!-- ONGLET 4 : POLITIQUES D'AUTONOMIE & JOURNAL D'AUDIT RÉVERSIBLE -->
+    <section id="tab-policies" class="tab-panel">
+      <div class="two-cols">
+        <div class="card">
+          <h3>2. Politiques de Gouvernance (<code>sem6000/policies/global</code>)</h3>
+          <p class="muted">Ces règles sont stockées en <code>MQTT Retained</code> sur Mosquitto et gouvernent le calcul des scores et le degré d'autonomie.</p>
+          <form id="policyForm" class="form-grid">
+            <fieldset>
+              <legend>Règles Radio BLE &amp; Anti-Oscillation</legend>
+              <label>Plancher minimal d'éligibilité GATT (dBm)
+                <input type="number" id="polMinRssi" min="-105" max="-50" step="1" required />
+              </label>
+              <label>Seuil de réception confortable (dBm)
+                <input type="number" id="polGoodRssi" min="-100" max="-45" step="1" required />
+              </label>
+              <label>Gain minimal d'hystérésis pour transfert (dB)
+                <input type="number" id="polGainDb" min="2" max="30" step="1" required />
+              </label>
+              <label>Fenêtre d'observation stabilité (minutes)
+                <input type="number" id="polWindowMin" min="5" max="180" step="5" required />
+              </label>
+            </fieldset>
+
+            <fieldset>
+              <legend>Capacité &amp; Cycle de Vie</legend>
+              <label>Nombre maximal de prises gérées par Tour
+                <input type="number" id="polMaxPlugs" min="1" max="12" step="1" required />
+              </label>
+              <label>Délai avant reprise sur panne Tour LWT (secondes)
+                <input type="number" id="polFailoverSec" min="30" max="3600" step="15" required />
+              </label>
+              <label>Inactivité avant proposition d'abandon (jours)
+                <input type="number" id="polAbandonDays" min="1" max="90" step="1" required />
+              </label>
+            </fieldset>
+
+            <fieldset class="full-span">
+              <legend>Niveaux d'Autonomie par Scénario</legend>
+              <div class="autonomy-grid">
+                <label>Adoption d'une prise découverte
+                  <select id="modeAdoption">
+                    <option value="MANUAL_ONLY">Manuel uniquement</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                  </select>
+                </label>
+                <label>Transfert vers une Tour offrant un meilleur RSSI
+                  <select id="modeBetterRssi">
+                    <option value="DISABLED">Désactivé</option>
+                    <option value="MANUAL_ONLY">Manuel uniquement</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                    <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
+                  </select>
+                </label>
+                <label>Rééquilibrage de charge entre Tours
+                  <select id="modeRebalance">
+                    <option value="DISABLED">Désactivé</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                    <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
+                  </select>
+                </label>
+                <label>Bascule secours sur chute d'une Tour (Failover LWT)
+                  <select id="modeFailover">
+                    <option value="DISABLED">Désactivé</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                    <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
+                  </select>
+                </label>
+                <label>Retour nominal après rétablissement d'une Tour
+                  <select id="modeFailback">
+                    <option value="MANUAL_ONLY">Manuel uniquement</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                    <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
+                  </select>
+                </label>
+                <label>Prise inactive prolongée (abandon)
+                  <select id="modeAbandon">
+                    <option value="DISABLED">Désactivé</option>
+                    <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
+                  </select>
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="form-footer full-span">
+              <button type="submit" class="btn btn-primary">💾 Enregistrer la Politique sur MQTT (Retained)</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="audit-header">
+            <div>
+              <h3>Journal Chronologique d'Audit &amp; Traçabilité</h3>
+              <p class="muted">Historique horodaté des observations clés, politiques, recommandations et décisions.</p>
+            </div>
+            <div class="audit-controls">
+              <select id="auditPillarFilter">
+                <option value="">Tous les piliers</option>
+                <option value="OBSERVED">1. Observé</option>
+                <option value="POLICY">2. Politique</option>
+                <option value="RECOMMENDATION">3. Recommandation</option>
+                <option value="DECISION">4. Décision</option>
+              </select>
+              <button id="btnRefreshAudit" class="btn btn-secondary">↻</button>
+            </div>
+          </div>
+          <div id="auditList" class="audit-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- TIROIR MODAL : FICHE PRISE, AFFECTATION EXPLICABLE & RÉGLAGES MATÉRIELS SEM6000 -->
+  <div id="plugModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-drawer">
+      <div class="modal-header">
+        <div>
+          <h3 id="modalPlugTitle">Fiche Prise SEM6000</h3>
+          <p id="modalPlugSub" class="muted mono"></p>
+        </div>
+        <button id="btnCloseModal" class="btn-close">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Bloc A : Explication comparative des Scores par Tour + Courbe RSSI 24h -->
+        <div class="modal-section">
+          <h4>1. Bilan Radio Observé &amp; Scores d'Affinité par Tour</h4>
+          <div id="modalTowerScores" class="tower-scores-list"></div>
+          <div class="chart-box">
+            <div class="chart-title">Historique RSSI glissant (24 h — seuil GATT en pointillés rouges)</div>
+            <svg id="modalRssiSvg" viewBox="0 0 560 150" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+
+        <!-- Bloc B : Identité, Périmètre & Décision d'Affectation -->
+        <form id="modalPlugForm" class="modal-section">
+          <h4>4. Identité, Statut Administratif &amp; Affectation à une Tour</h4>
+          <div class="form-row-2">
+            <label>Nom humain du poste
+              <input type="text" id="mpName" maxlength="39" placeholder="ex: Chambre Cédric" required />
+            </label>
+            <label>Profil énergétique (futur polling adaptatif)
+              <select id="mpProfile">
+                <option value="IT_MEDIA">IT / Multimédia / Bureau</option>
+                <option value="CYCLIQUE">Électroménager cyclique (LL / SL / LV)</option>
+                <option value="FROID">Froid / Congélateur (Sentinelle)</option>
+                <option value="VE">Charge Véhicule / Vélo électrique</option>
+                <option value="LABO">Banc Labo / Observation fine</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label>Périmètre de gestion
+              <select id="mpAdminState">
+                <option value="DISCOVERED">🔵 Découverte (non prise en charge)</option>
+                <option value="MANAGED">🟢 Gérée (assignée à une Tour)</option>
+                <option value="IGNORED">⚪ Hors périmètre (exclue volontairement)</option>
+              </select>
+            </label>
+            <label>Tour porteuse assignée
+              <select id="mpAssignedTower"></select>
+            </label>
+          </div>
+
+          <label class="checkbox-inline">
+            <input type="checkbox" id="mpPinned" />
+            <span>📌 Épingler sur cette Tour (interdire tout transfert automatique futur)</span>
+          </label>
+
+          <label>Motif / Note d'administration (traçabilité)
+            <input type="text" id="mpReason" maxlength="140" placeholder="ex: Affectation initiale optimale étage" />
+          </label>
+
+          <div id="mpRollbackBanner" class="rollback-banner hidden">
+            <span id="mpRollbackText"></span>
+            <button type="button" id="btnModalRollback" class="btn btn-warning btn-sm">↩️ Annuler (Rollback)</button>
+          </div>
+
+          <!-- Bloc C : Paramètres Matériels Internes de la Prise SEM6000 -->
+          <h4 class="mt-16">Paramètres Matériels Internes SEM6000 (<code>hardware_config</code> Desired)</h4>
+          <div class="info-callout">
+            💡 <strong>Contexte tarifaire France :</strong> Le firmware SEM6000 ne supporte qu'un unique créneau Heures Creuses (incompatible avec la réforme française à 2 plages HC/24h). Par défaut, l'option HC reste <strong>désactivée</strong> avec un tarif pivot de <strong>0,10 €/kWh</strong> idéal pour le calcul mental (<code>1 € = 10 kWh</code>).
+          </div>
+
+          <div class="form-row-2">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="mpLedRing" checked />
+              <span>💡 Autoriser l'anneau lumineux (LED Ring)</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="mpSyncBleName" checked />
+              <span>🏷️ Synchroniser le nom interne BLE de la prise</span>
+            </label>
+          </div>
+
+          <div class="form-row-2">
+            <label>Puissance maximale autorisée Pmax (100..3680 W)
+              <input type="number" id="mpPmax" min="100" max="3680" step="10" value="3680" required />
+            </label>
+            <label>Tarif standard / pivot (€/kWh)
+              <input type="number" id="mpPriceStd" min="0" max="5" step="0.001" value="0.10" required />
+            </label>
+          </div>
+
+          <label class="checkbox-inline">
+            <input type="checkbox" id="mpHcEnabled" />
+            <span>Activer malgré tout le créneau mono-plage Heures Creuses interne à la prise</span>
+          </label>
+
+          <div id="mpHcDetails" class="form-row-3 hidden">
+            <label>Tarif HC (€/kWh)
+              <input type="number" id="mpPriceHc" min="0" max="5" step="0.001" value="0.10" />
+            </label>
+            <label>Début HC
+              <input type="time" id="mpHcStart" value="22:00" />
+            </label>
+            <label>Fin HC
+              <input type="time" id="mpHcEnd" value="06:00" />
+            </label>
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" id="btnCancelModal" class="btn btn-secondary">Fermer</button>
+            <button type="submit" class="btn btn-primary">💾 Enregistrer Fiche &amp; Décision sur MQTT</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/static/app.js?v=0.1.2"></script>
+</body>
+</html>

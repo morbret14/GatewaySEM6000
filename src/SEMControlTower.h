@@ -1,6 +1,6 @@
 /**
  * @file SEMControlTower.h
- * @brief Couche 3 (v0.2.0) : Tour de contrôle locale gérant un pool de prises Voltcraft SEM6000-FR.
+ * @brief Couche 3 (v0.2.1) : Tour de contrôle locale gérant un pool de prises Voltcraft SEM6000-FR.
  *
  * Responsabilités principales :
  *   1. Scan Passif BLE Continu (écoute passive type sonar, 0 % TX sur les canaux 37/38/39 hors sessions GATT) :
@@ -13,18 +13,19 @@
  *      - Priorité 2 : Sortie prioritaire de ZONE_GRISE dès T_ESP32 >= HH:00:30.
  *      - Priorité 3 : Reprise prioritaire dès le retour d'annonce BLE d'une prise précédemment silencieuse.
  *      - Priorité 4 : Scrutation périodique nominale avec abandon immédiat (0 ms) si la prise est silencieuse en annonce.
- *   3. Modes Opératoires Pilotables (Domoticz / MQTT) :
- *      - TOWER_MODE_NOMINAL        : Scrutation périodique normale + scan passif entre les sessions.
- *      - TOWER_MODE_PAUSE_GATT_TTL : Suspension temporaire des sessions GATT (ex. 15 min auto-expirantes pour laisser
- *                                    l'application mobile accéder librement à une prise), scan passif maintenu.
- *      - TOWER_MODE_STANDBY_SPARE  : Mode veille/secours (scan passif actif, aucune session GATT engagée).
+ *   3. Modes Opératoires Pilotables (Console Web / MQTT) :
+ *      - TOWER_MODE_NOMINAL        : En service — scrutation périodique normale + scan passif entre les sessions.
+ *      - TOWER_MODE_PAUSE_GATT_TTL : En service — suspension temporaire des sessions GATT (ex. 15 min auto-expirantes
+ *                                    pour laisser l'application mobile accéder librement à une prise), scan passif maintenu.
+ *      - TOWER_MODE_STANDBY_SPARE  : En sommeil (réserve dormante auto-réveillable) — radio BLE coupée (0 scan, 0 GATT),
+ *        (alias TOWER_MODE_SLEEP_RESERVE) n'est autorisé que si le pool géré local est vide (0 prise).
  *
  * Conformité GEMINI.md Section 5 :
  *   - Zéro usage de la classe Arduino String (buffers statiques char[] exclusivement).
  *   - Zéro allocation dynamique dans tick() ni dans le callback NimBLE sur Core 0.
  *   - Synchronisation Core 0 (NimBLE Host) <-> Core 1 (Application) par section critique portMUX_TYPE RAII en SRAM interne.
  *
- * @version 0.2.0
+ * @version 0.2.1
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
  */
@@ -39,20 +40,21 @@
 #include "ManagedSEM6000.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "SEMControlTower v0.2.0 requiert SEM6000Device >= v0.4.1");
+              "SEMControlTower v0.2.1 requiert SEM6000Device >= v0.4.1");
 static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000201,
-              "SEMControlTower v0.2.0 requiert ManagedSEM6000 >= v0.2.1");
+              "SEMControlTower v0.2.1 requiert ManagedSEM6000 >= v0.2.1");
 
 #define SEM_CONTROL_TOWER_VERSION_MAJOR 0
 #define SEM_CONTROL_TOWER_VERSION_MINOR 2
-#define SEM_CONTROL_TOWER_VERSION_PATCH 0
-#define SEM_CONTROL_TOWER_VERSION_HEX   0x000200
-#define SEM_CONTROL_TOWER_VERSION_STR   "0.2.0"
+#define SEM_CONTROL_TOWER_VERSION_PATCH 1
+#define SEM_CONTROL_TOWER_VERSION_HEX   0x000201
+#define SEM_CONTROL_TOWER_VERSION_STR   "0.2.1"
 
 enum TowerOperatingMode : uint8_t {
-    TOWER_MODE_NOMINAL = 0,        // Scrutation périodique active + scan passif BLE entre les sessions
-    TOWER_MODE_PAUSE_GATT_TTL = 1, // Sessions GATT suspendues temporairement (maintenance mobile, retour auto sur TTL)
-    TOWER_MODE_STANDBY_SPARE = 2   // Tour en veille/secours (scan passif seul, zéro connexion GATT)
+    TOWER_MODE_NOMINAL = 0,        // En service : scrutation périodique active + scan passif BLE entre les sessions
+    TOWER_MODE_PAUSE_GATT_TTL = 1, // En service : sessions GATT suspendues temporairement (scan passif maintenu)
+    TOWER_MODE_STANDBY_SPARE = 2,  // En sommeil / réserve dormante auto-réveillable (radio BLE coupée : 0 scan, 0 GATT)
+    TOWER_MODE_SLEEP_RESERVE = 2   // Alias sémantique explicite de TOWER_MODE_STANDBY_SPARE
 };
 
 enum TowerEventType : uint8_t {
@@ -176,9 +178,11 @@ public:
     bool tick(const struct tm& espTime, TowerTickEvent& outEvent);
 
     /**
-     * @brief Change le mode opératoire de la Tour (Nominal, Pause GATT à TTL auto-expirant, ou Veille Secours).
+     * @brief Change le mode opératoire de la Tour.
+     *        La mise en sommeil (TOWER_MODE_SLEEP_RESERVE) coupe totalement le scan BLE et est refusée (false)
+     *        si m_managedCount > 0.
      */
-    void setOperatingMode(TowerOperatingMode mode, uint32_t pauseTtlMs = DEFAULT_PAUSE_GATT_TTL_MS);
+    bool setOperatingMode(TowerOperatingMode mode, uint32_t pauseTtlMs = DEFAULT_PAUSE_GATT_TTL_MS);
     TowerOperatingMode getOperatingMode() const { return m_operatingMode; }
     uint32_t getRemainingPauseSec() const;
 

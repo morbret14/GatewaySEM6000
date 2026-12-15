@@ -12,7 +12,8 @@
  *
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
- * @requires SEMControlTower >= v0.2.0 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000200)
+ * @requires SEMControlTower >= v0.2.1 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201)
+ * @requires SEMTowerMqttNode >= v0.1.3 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000103)
  */
 
 #include <Arduino.h>
@@ -29,8 +30,10 @@ static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
               "exp_27_first_tower_domoticz.cpp requiert SEM6000Device >= v0.4.1");
 static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000201,
               "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.1");
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000200,
-              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.2.0");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201,
+              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.2.1");
+static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000103,
+              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.1.3");
 
 #ifndef WIFI_SSID_2
 #define WIFI_SSID_2     ""
@@ -88,7 +91,7 @@ static bool readLineWithTimeout(char* outBuf, size_t maxLen, uint32_t timeoutMs)
 static const char* modeToStr(TowerOperatingMode m) {
     switch (m) {
         case TOWER_MODE_PAUSE_GATT_TTL: return "Pause_BLE_15m";
-        case TOWER_MODE_STANDBY_SPARE:  return "Veille_Secours";
+        case TOWER_MODE_STANDBY_SPARE:  return "Sommeil_Reserve (BLE OFF)";
         case TOWER_MODE_NOMINAL:
         default:                        return "Nominal";
     }
@@ -183,13 +186,16 @@ void setup() {
     seed.fallbackBrokerHost = "";
     seed.fallbackBrokerPort = 1883;
 
-    // 1. Initialisation BLE + Scan Passif de la Tour (0 prise assignée au pool)
+    // 1. Pré-chargement NVS (restaure op_mode = Sommeil/Réserve AVANT l'init BLE pour rester à 0 % scan au boot)
+    g_mqttNode.preloadNvsConfig(seed);
+
+    // 2. Initialisation BLE + Scan Passif de la Tour (0 prise assignée au pool)
     NimBLEDevice::init("SEMControlTower");
     NimBLEDevice::setMTU(160);
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
     g_tower.begin();
 
-    // 2. Démarrage du nœud réseau (Wi-Fi Primaire/Secondaire + NTP + mDNS Avahi + Client MQTT Auto-Discovery)
+    // 3. Démarrage du nœud réseau (Wi-Fi Primaire/Secondaire + NTP + mDNS Avahi + Client MQTT Auto-Discovery)
     while (!g_mqttNode.begin(seed)) {
         if (g_mqttNode.isWifiConnected() && g_mqttNode.getBrokerHost()[0] == '\0') {
             Serial.println("\n  ⚠️  Aucune annonce mDNS (_sem6000-mqtt._tcp) reçue sur le réseau Wi-Fi !");

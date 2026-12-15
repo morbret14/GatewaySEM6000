@@ -1,6 +1,6 @@
 /**
  * @file SEMTowerMqttNode.h
- * @brief Couche 3 Réseau (v0.1.1) : Nœud réseau autonome d'une SEMControlTower :
+ * @brief Couche 3 Réseau (v0.1.3) : Nœud réseau autonome d'une SEMControlTower :
  *          1. Génération automatique de l'UID technique immuable depuis la MAC matérielle (sem_tower_XXXXXX),
  *             utilisé comme nom d'affichage au bootstrap puis comme clé interne invariante (unique_id) après
  *             personnalisation du nom humain (friendly_name) via MQTT.
@@ -9,19 +9,19 @@
  *             les mots de passe en sortie).
  *          3. Auto-découverte du broker MQTT sur le LAN par mDNS / DNS-SD (_sem6000-mqtt._tcp / _mqtt._tcp)
  *             doublée d'un cache NVS de la dernière IP valide.
- *          4. Intégration native Domoticz v2026.3+ via MQTT Auto-Discovery (<mqtt_client.h> ESP-IDF, zéro String) :
- *             supervision de la Tour (En ligne LWT, RSSI Wi-Fi, Free Heap Ko, Bilan Scan Passif BLE) et pilotage
- *             bidirectionnel (Sélecteur Mode Tour + Consigne numérique Période de scrutation).
+ *          4. Intégration épurée Domoticz v2026.3+ via MQTT Auto-Discovery (<mqtt_client.h> ESP-IDF, zéro String) :
+ *             trio de santé long terme (Statut LWT, Signal Wi-Fi dbm, Free Heap kB), l'administration opérationnelle
+ *             et la matrice Sonar étant assurées par la Console Web SEMNetworkController.
  *
  * Conformité GEMINI.md Section 5 :
  *   - Zéro usage de la classe Arduino String.
  *   - Zéro allocation dynamique dans tick() ni dans le gestionnaire d'événements MQTT.
  *   - File circulaire protégée par portMUX_TYPE (RAII en SRAM interne) entre la tâche MQTT ESP-IDF et loop().
  *
- * @version 0.1.1
+ * @version 0.1.3
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
- * @requires SEMControlTower >= v0.2.0 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000200)
+ * @requires SEMControlTower >= v0.2.1 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201)
  */
 
 #ifndef SEM_TOWER_MQTT_NODE_H
@@ -33,11 +33,11 @@
 #include <esp_idf_version.h>
 #include "SEMControlTower.h"
 
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000200,
-              "SEMTowerMqttNode v0.1.1 requiert SEMControlTower >= v0.2.0");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201,
+              "SEMTowerMqttNode v0.1.3 requiert SEMControlTower >= v0.2.1");
 
-#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.1.1"
-#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000101
+#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.1.3"
+#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000103
 
 struct SEMTowerBootstrapSeed {
     const char* wifiPrimarySsid;
@@ -56,9 +56,15 @@ public:
     ~SEMTowerMqttNode();
 
     /**
-     * @brief Charge la configuration NVS (avec graine initiale optionnelle), génère l'UID matériel
-     *        sem_tower_XXXXXX, connecte le Wi-Fi (Primaire ou Secondaire), synchronise NTP (UTC+1 fixe),
-     *        découvre le broker MQTT par mDNS et démarre le client MQTT asynchrone ESP-IDF.
+     * @brief Pré-charge l'identité matérielle et la configuration NVS (dont op_mode = Sommeil/Réserve)
+     *        AVANT l'appel à SEMControlTower::begin(), afin qu'une Tour endormie n'allume pas son
+     *        scanner BLE au redémarrage.
+     */
+    void preloadNvsConfig(const SEMTowerBootstrapSeed& seed);
+
+    /**
+     * @brief Charge la configuration NVS (si non pré-chargée), connecte le Wi-Fi (Primaire ou Secondaire),
+     *        synchronise NTP (UTC+1 fixe), découvre le broker MQTT par mDNS et démarre le client MQTT.
      */
     bool begin(const SEMTowerBootstrapSeed& seed);
 
@@ -97,6 +103,7 @@ private:
 
     struct RxMqttMessage {
         bool used;
+        bool retained;
         char topic[RX_TOPIC_MAX_LEN];
         char payload[RX_PAYLOAD_MAX_LEN];
     };
@@ -131,13 +138,11 @@ private:
     char     m_topicCmdWifiSub[64];
     char     m_topicCmdModeSub[64];
     char     m_topicCmdPollSecSub[64];
-    char     m_topicStateModePub[64];
-    char     m_topicStatePollSecPub[64];
-    char     m_topicStateScanSummaryPub[72];
     char     m_topicStateWifiRssiPub[64];
     char     m_topicStateFreeHeapPub[64];
 
     // État dynamique
+    bool          m_nvsPreloaded;
     volatile bool m_mqttConnected;
     volatile bool m_onConnectBootstrapPending;
     bool          m_pendingReboot;
@@ -160,13 +165,13 @@ private:
     bool discoverMqttBrokerMdns(char* outHost, size_t hostMaxLen, uint16_t& outPort);
     bool startMqttClient();
 
-    void enqueueIncomingMessageFromIsrTask(const char* topic, int topicLen, const char* data, int dataLen);
+    void enqueueIncomingMessageFromIsrTask(const char* topic, int topicLen, const char* data, int dataLen, bool retained);
     bool dequeueIncomingMessage(RxMqttMessage& outMsg);
     void processIncomingMessage(const RxMqttMessage& msg);
 
     void handleModeCommand(const char* modeStr);
     void handlePollSecCommand(const char* secStr);
-    void handleJsonConfigUpdate(const char* jsonStr, bool allowWifiSecrets);
+    void handleJsonConfigUpdate(const char* jsonStr, bool allowWifiSecrets, bool ignoreOperatingMode = false);
 
     void publishAutoDiscoveryConfigs();
     void publishEffectiveConfigSnapshot();

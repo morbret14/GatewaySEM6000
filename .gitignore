@@ -4,3 +4,9 @@
 .vscode/launch.json
 .vscode/ipch
 include/wifi_secrets.h
+webapp/.venv/
+webapp/__pycache__/
+webapp/**/__pycache__/
+webapp/.env
+webapp/*.db
+webapp/*.db-*

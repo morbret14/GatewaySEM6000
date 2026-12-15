@@ -1,10 +1,10 @@
 /**
  * @file SEMTowerMqttNode.cpp
- * @brief Implémentation de SEMTowerMqttNode v0.1.1 (UID matériel, double Wi-Fi, mDNS Avahi & Domoticz Auto-Discovery).
- * @version 0.1.1
+ * @brief Implémentation de SEMTowerMqttNode v0.1.3 (pré-chargement NVS avant init BLE, protection Retained /config, Sommeil BLE-off & trio Domoticz).
+ * @version 0.1.3
  * @requires SEM6000Device >= v0.4.1
  * @requires ManagedSEM6000 >= v0.2.1
- * @requires SEMControlTower >= v0.2.0
+ * @requires SEMControlTower >= v0.2.1
  */
 
 #include "SEMTowerMqttNode.h"
@@ -40,6 +40,7 @@ SEMTowerMqttNode::SEMTowerMqttNode(SEMControlTower& tower)
       m_rxMux(portMUX_INITIALIZER_UNLOCKED),
       m_brokerPort(1883),
       m_brokerDiscoveredViaMdns(false),
+      m_nvsPreloaded(false),
       m_mqttConnected(false),
       m_onConnectBootstrapPending(false),
       m_pendingReboot(false),
@@ -88,9 +89,6 @@ void SEMTowerMqttNode::buildTopicStrings() {
     snprintf(m_topicCmdWifiSub,          sizeof(m_topicCmdWifiSub),          "sem6000/towers/%s/cmd/wifi",            m_towerUid);
     snprintf(m_topicCmdModeSub,          sizeof(m_topicCmdModeSub),          "sem6000/towers/%s/cmd/mode",            m_towerUid);
     snprintf(m_topicCmdPollSecSub,       sizeof(m_topicCmdPollSecSub),       "sem6000/towers/%s/cmd/poll_sec",        m_towerUid);
-    snprintf(m_topicStateModePub,        sizeof(m_topicStateModePub),        "sem6000/towers/%s/state/mode",          m_towerUid);
-    snprintf(m_topicStatePollSecPub,     sizeof(m_topicStatePollSecPub),     "sem6000/towers/%s/state/poll_sec",      m_towerUid);
-    snprintf(m_topicStateScanSummaryPub, sizeof(m_topicStateScanSummaryPub), "sem6000/towers/%s/state/scan_summary",  m_towerUid);
     snprintf(m_topicStateWifiRssiPub,    sizeof(m_topicStateWifiRssiPub),    "sem6000/towers/%s/state/wifi_rssi",     m_towerUid);
     snprintf(m_topicStateFreeHeapPub,    sizeof(m_topicStateFreeHeapPub),    "sem6000/towers/%s/state/free_heap_kb",  m_towerUid);
 }
@@ -121,6 +119,10 @@ void SEMTowerMqttNode::loadOrSeedNvsConfig(const SEMTowerBootstrapSeed& seed) {
         uint32_t savedSilSec = prefs.getULong("sil_s", 0);
         if (savedSilSec >= 2UL && savedSilSec <= 120UL) {
             m_tower.setAdvSilenceThresholdMs(savedSilSec * 1000UL);
+        }
+        uint8_t savedOpMode = prefs.getUChar("op_mode", (uint8_t)TOWER_MODE_NOMINAL);
+        if (savedOpMode == (uint8_t)TOWER_MODE_SLEEP_RESERVE && m_tower.getManagedCount() == 0) {
+            m_tower.setOperatingMode(TOWER_MODE_SLEEP_RESERVE);
         }
         prefs.end();
     }
@@ -167,6 +169,11 @@ void SEMTowerMqttNode::saveNvsConfig() {
     prefs.putUShort("m_port",  m_brokerPort);
     prefs.putULong("poll_s",   m_tower.getNominalPollPeriodMs() / 1000UL);
     prefs.putULong("sil_s",    m_tower.getAdvSilenceThresholdMs() / 1000UL);
+    // Persiste uniquement l'état permanent (Nominal vs Sommeil/Réserve), jamais la pause temporaire 15m
+    uint8_t persistedMode = (m_tower.getOperatingMode() == TOWER_MODE_SLEEP_RESERVE)
+                                ? (uint8_t)TOWER_MODE_SLEEP_RESERVE
+                                : (uint8_t)TOWER_MODE_NOMINAL;
+    prefs.putUChar("op_mode",  persistedMode);
     prefs.end();
 }
 
@@ -346,13 +353,21 @@ bool SEMTowerMqttNode::startMqttClient() {
     return true;
 }
 
-bool SEMTowerMqttNode::begin(const SEMTowerBootstrapSeed& seed) {
+void SEMTowerMqttNode::preloadNvsConfig(const SEMTowerBootstrapSeed& seed) {
+    if (m_nvsPreloaded) return;
     initHardwareUidAndDefaultName();
     buildTopicStrings();
     loadOrSeedNvsConfig(seed);
+    m_nvsPreloaded = true;
+}
 
-    Serial.printf("\n  🆔 UID Technique Matériel : %s | Nom affiché actuel : \"%s\"\n",
-                  m_towerUid, m_friendlyName);
+bool SEMTowerMqttNode::begin(const SEMTowerBootstrapSeed& seed) {
+    if (!m_nvsPreloaded) {
+        preloadNvsConfig(seed);
+    }
+
+    Serial.printf("\n  🆔 UID Technique Matériel : %s | Nom affiché actuel : \"%s\" | Mode initial NVS : %s\n",
+                  m_towerUid, m_friendlyName, operatingModeToDomoticzOption(m_tower.getOperatingMode()));
 
     if (!connectWifiResilient()) {
         return false;
@@ -391,9 +406,8 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
     switch (static_cast<esp_mqtt_event_id_t>(eventId)) {
         case MQTT_EVENT_CONNECTED:
             self->m_mqttConnected = true;
-            // Publication immédiate de la disponibilité LWT "online" (Retained)
-            esp_mqtt_client_publish(self->m_mqttClient, self->m_topicStatusLwt, "online", 0, 1, 1);
-            // Abonnements aux commandes Domoticz et au topic de configuration JSON Retained
+            // Abonnements aux commandes et au topic de configuration JSON
+            // (la publication coordonnée config/current + status="online" partira ensemble dans tick() -> publishFullStateNow())
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicConfigSub,     1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdWifiSub,    1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdModeSub,    1);
@@ -408,7 +422,7 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
         case MQTT_EVENT_DATA:
             // Ignorer les messages fragmentés (nos payloads de commande font < 384 o)
             if (ev->current_data_offset == 0 && ev->topic_len > 0 && ev->data_len > 0) {
-                self->enqueueIncomingMessageFromIsrTask(ev->topic, ev->topic_len, ev->data, ev->data_len);
+                self->enqueueIncomingMessageFromIsrTask(ev->topic, ev->topic_len, ev->data, ev->data_len, ev->retain != 0);
             }
             break;
 
@@ -420,7 +434,8 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
 void SEMTowerMqttNode::enqueueIncomingMessageFromIsrTask(const char* topic,
                                                          int topicLen,
                                                          const char* data,
-                                                         int dataLen) {
+                                                         int dataLen,
+                                                         bool retained) {
     MqttQueueGuard lock(&m_rxMux);
     size_t nextHead = (m_rxHead + 1) % RX_QUEUE_CAPACITY;
     if (nextHead == m_rxTail) {
@@ -435,6 +450,7 @@ void SEMTowerMqttNode::enqueueIncomingMessageFromIsrTask(const char* topic,
     slot.topic[tCopy] = '\0';
     memcpy(slot.payload, data, dCopy);
     slot.payload[dCopy] = '\0';
+    slot.retained = retained;
     slot.used = true;
 
     m_rxHead = nextHead;
@@ -479,35 +495,17 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
              m_friendlyName, m_towerUid, m_topicStatusLwt, devBlock);
     esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
 
-    // 2. Sélecteur Mode Opératoire de la Tour (select -> Selector Switch Domoticz)
+    // Purge propre sur Mosquitto des anciennes fiches v0.1.0/v0.1.1 désormais déléguées à la Console Web
     snprintf(topic, sizeof(topic), "homeassistant/select/%s/mode/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
-             "{\"name\":\"%s - Mode\",\"unique_id\":\"%s_mode\",\"state_topic\":\"%s\",\"command_topic\":\"%s\","
-             "\"availability_topic\":\"%s\","
-             "\"options\":[\"Nominal\",\"Pause_BLE_15m\",\"Scan_Passif\",\"Veille_Secours\",\"Reboot\"],%s}",
-             m_friendlyName, m_towerUid, m_topicStateModePub, m_topicCmdModeSub, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
-
-    // 3. Consigne Période de Scrutation BLE des Prises du Pool (number -> Réglages Matériel Domoticz)
+    esp_mqtt_client_publish(m_mqttClient, topic, "", 0, 1, 1);
     snprintf(topic, sizeof(topic), "homeassistant/number/%s/poll_sec/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
-             "{\"name\":\"%s - Periode poll prises\",\"unique_id\":\"%s_poll_sec\",\"state_topic\":\"%s\",\"command_topic\":\"%s\","
-             "\"availability_topic\":\"%s\",\"min\":10,\"max\":300,\"step\":5,\"unit_of_measurement\":\"s\",%s}",
-             m_friendlyName, m_towerUid, m_topicStatePollSecPub, m_topicCmdPollSecSub, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
-
-    // 4. Capteur Texte : Synthèse du Scan Passif BLE
+    esp_mqtt_client_publish(m_mqttClient, topic, "", 0, 1, 1);
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/scan_summary/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
-             "{\"name\":\"%s - Scan Passif BLE\",\"unique_id\":\"%s_scan_summary\",\"state_topic\":\"%s\","
-             "\"availability_topic\":\"%s\",%s}",
-             m_friendlyName, m_towerUid, m_topicStateScanSummaryPub, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
-
-    // 5. Signal Wi-Fi de la Tour ("dbm" en minuscules : contourne le rejet "szUnit == dBm" de Domoticz MQTTAutoDiscover.cpp:3410)
+    esp_mqtt_client_publish(m_mqttClient, topic, "", 0, 1, 1);
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/wifi_rssi/config", m_towerUid);
-    esp_mqtt_client_publish(m_mqttClient, topic, "", 0, 1, 1); // Purge propre d'une éventuelle fiche v0.1.0 obsolète
+    esp_mqtt_client_publish(m_mqttClient, topic, "", 0, 1, 1);
 
+    // 2. Signal Wi-Fi de la Tour ("dbm" en minuscules : contourne le rejet "szUnit == dBm" de Domoticz MQTTAutoDiscover.cpp:3410)
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/wifi_signal/config", m_towerUid);
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s - Signal Wi-Fi\",\"unique_id\":\"%s_wifi_signal\",\"state_topic\":\"%s\","
@@ -516,7 +514,7 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
              m_friendlyName, m_towerUid, m_topicStateWifiRssiPub, m_topicStatusLwt, devBlock);
     esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
 
-    // 6. Mémoire Libre SRAM Interne (Free Heap en kB)
+    // 3. Mémoire Libre SRAM Interne (Free Heap en kB)
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/free_heap/config", m_towerUid);
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s - Free Heap\",\"unique_id\":\"%s_free_heap\",\"state_topic\":\"%s\","
@@ -528,12 +526,14 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
 void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
     if (!m_mqttClient || !m_mqttConnected) return;
 
+    TowerPassiveScanStats scanStats;
+    m_tower.getPassiveScanStats(scanStats);
     IPAddress ip = WiFi.localIP();
-    char json[512];
+    char json[540];
     snprintf(json, sizeof(json),
              "{\"tower_uid\":\"%s\",\"friendly_name\":\"%s\","
              "\"poll_period_sec\":%lu,\"adv_silence_sec\":%lu,"
-             "\"operating_mode\":\"%s\","
+             "\"operating_mode\":\"%s\",\"ble_scan_active\":%s,"
              "\"active_wifi_ssid\":\"%s\",\"wifi_primary_ssid\":\"%s\",\"wifi_secondary_configured\":%s,"
              "\"ip\":\"%u.%u.%u.%u\",\"broker\":\"%s:%u\",\"mdns_discovered\":%s}",
              m_towerUid,
@@ -541,6 +541,7 @@ void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
              (unsigned long)(m_tower.getNominalPollPeriodMs() / 1000UL),
              (unsigned long)(m_tower.getAdvSilenceThresholdMs() / 1000UL),
              operatingModeToDomoticzOption(m_tower.getOperatingMode()),
+             scanStats.passiveScanActive ? "true" : "false",
              m_activeWifiSsid,
              m_wifiSsid1,
              hasSecondaryWifi() ? "true" : "false",
@@ -561,36 +562,11 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
     size_t unassignedCount = 0;
     m_tower.getUnassignedPlugsSnapshot(unassigned, SEMControlTower::MAX_UNASSIGNED_PLUGS, unassignedCount);
 
-    size_t activeUnassigned = 0;
-    int8_t strongestRssi = -127;
-    for (size_t i = 0; i < unassignedCount; i++) {
-        if (unassigned[i].lastSeenAgeMs <= 30000UL) {
-            activeUnassigned++;
-        }
-        if (unassigned[i].lastRssiDbm > strongestRssi) {
-            strongestRssi = unassigned[i].lastRssiDbm;
-        }
-    }
-
-    size_t managedTotal  = m_tower.getManagedCount();
-    size_t managedOnline = 0;
-    for (size_t i = 0; i < managedTotal; i++) {
-        TowerManagedStatus st;
-        if (m_tower.getManagedSlotStatus(i, st) && st.advSeenEver && !st.isAdvSilent &&
-            st.lastSeenAgeMs <= m_tower.getAdvSilenceThresholdMs()) {
-            managedOnline++;
-        }
-    }
-
-    // 1. États unitaires plats pour Domoticz Auto-Discovery (rappel "online" post-discovery inclus pour 1er boot)
+    // 1. États unitaires plats pour le trio Domoticz Auto-Discovery (Statut, Signal Wi-Fi, Free Heap)
     esp_mqtt_client_publish(m_mqttClient, m_topicStatusLwt, "online", 0, 1, 1);
 
     const char* modeOpt = operatingModeToDomoticzOption(scanStats.operatingMode);
-    esp_mqtt_client_publish(m_mqttClient, m_topicStateModePub, modeOpt, 0, 1, 1);
-
     char numBuf[24];
-    snprintf(numBuf, sizeof(numBuf), "%lu", (unsigned long)(m_tower.getNominalPollPeriodMs() / 1000UL));
-    esp_mqtt_client_publish(m_mqttClient, m_topicStatePollSecPub, numBuf, 0, 1, 1);
 
     int32_t wifiRssi = isWifiConnected() ? WiFi.RSSI() : -100;
     snprintf(numBuf, sizeof(numBuf), "%ld", (long)wifiRssi);
@@ -600,34 +576,11 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
     snprintf(numBuf, sizeof(numBuf), "%.1f", freeHeapKb);
     esp_mqtt_client_publish(m_mqttClient, m_topicStateFreeHeapPub, numBuf, 0, 0, 1);
 
-    char summary[160];
-    if (scanStats.operatingMode == TOWER_MODE_PAUSE_GATT_TTL) {
-        snprintf(summary, sizeof(summary),
-                 "PAUSE BLE (%lus rest.) | Pool: %u/%u | Hors pool: %u SEM6000 (%u actives)",
-                 (unsigned long)scanStats.remainingPauseSec,
-                 (unsigned)managedOnline, (unsigned)managedTotal,
-                 (unsigned)unassignedCount, (unsigned)activeUnassigned);
-    } else if (unassignedCount > 0) {
-        snprintf(summary, sizeof(summary),
-                 "Mode: %s | Pool: %u/%u | Hors pool: %u SEM6000 (%u en ligne, max %d dBm)",
-                 modeOpt,
-                 (unsigned)managedOnline, (unsigned)managedTotal,
-                 (unsigned)unassignedCount, (unsigned)activeUnassigned,
-                 (int)strongestRssi);
-    } else {
-        snprintf(summary, sizeof(summary),
-                 "Mode: %s | Pool: %u/%u | Hors pool: 0 SEM6000 (%lu trames BLE)",
-                 modeOpt,
-                 (unsigned)managedOnline, (unsigned)managedTotal,
-                 (unsigned long)scanStats.totalBleFramesInspected);
-    }
-    esp_mqtt_client_publish(m_mqttClient, m_topicStateScanSummaryPub, summary, 0, 0, 1);
-
-    // 2. Rapport JSON technique de la Tour (sem6000/towers/<uid>/telemetry)
-    char telJson[384];
+    // 2. Rapport JSON technique de la Tour pour la Console Web (sem6000/towers/<uid>/telemetry)
+    char telJson[416];
     snprintf(telJson, sizeof(telJson),
              "{\"uid\":\"%s\",\"name\":\"%s\",\"uptime_s\":%lu,\"free_heap_b\":%lu,"
-             "\"wifi_ssid\":\"%s\",\"wifi_rssi\":%ld,\"mode\":\"%s\",\"pause_rem_s\":%lu,"
+             "\"wifi_ssid\":\"%s\",\"wifi_rssi\":%ld,\"mode\":\"%s\",\"ble_scan_active\":%s,\"pause_rem_s\":%lu,"
              "\"ble_frames\":%lu,\"sem_frames\":%lu,\"gatt_sessions\":%lu,\"skipped_silent\":%lu}",
              m_towerUid,
              m_friendlyName,
@@ -636,6 +589,7 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
              m_activeWifiSsid,
              (long)wifiRssi,
              modeOpt,
+             scanStats.passiveScanActive ? "true" : "false",
              (unsigned long)scanStats.remainingPauseSec,
              (unsigned long)scanStats.totalBleFramesInspected,
              (unsigned long)scanStats.totalSem6000FramesMatched,
@@ -647,8 +601,10 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
     char scanJson[1024];
     size_t pos = 0;
     pos += (size_t)snprintf(scanJson + pos, sizeof(scanJson) - pos,
-                            "{\"tower_uid\":\"%s\",\"unassigned_count\":%u,\"unassigned\":[",
-                            m_towerUid, (unsigned)unassignedCount);
+                            "{\"tower_uid\":\"%s\",\"ble_scan_active\":%s,\"unassigned_count\":%u,\"unassigned\":[",
+                            m_towerUid,
+                            scanStats.passiveScanActive ? "true" : "false",
+                            (unsigned)unassignedCount);
 
     for (size_t i = 0; i < unassignedCount && (pos + 110 < sizeof(scanJson)); i++) {
         const TowerUnassignedPlug& u = unassigned[i];
@@ -675,19 +631,27 @@ void SEMTowerMqttNode::publishFullStateNow() {
 void SEMTowerMqttNode::handleModeCommand(const char* modeStr) {
     if (!modeStr) return;
 
-    if (strcasecmp(modeStr, "Nominal") == 0) {
+    if (strcasecmp(modeStr, "Nominal") == 0 || strcasecmp(modeStr, "Reveiller") == 0 || strcasecmp(modeStr, "Wake") == 0) {
         m_tower.setOperatingMode(TOWER_MODE_NOMINAL);
-        Serial.println("  [MQTT -> TOUR] Mode changé : Nominal");
+        saveNvsConfig();
+        Serial.println("  [MQTT -> TOUR] État : EN SERVICE (mode Nominal, scan passif BLE actif)");
         publishFullStateNow();
     } else if (strcasecmp(modeStr, "Pause_BLE_15m") == 0) {
         m_tower.setOperatingMode(TOWER_MODE_PAUSE_GATT_TTL, 15UL * 60UL * 1000UL);
-        Serial.println("  [MQTT -> TOUR] Mode changé : Pause_BLE_15m (sessions GATT suspendues 15 min)");
+        Serial.println("  [MQTT -> TOUR] Mode BLE : Pause_BLE_15m (sessions GATT suspendues 15 min, scan maintenu)");
         publishFullStateNow();
-    } else if (strcasecmp(modeStr, "Veille_Secours") == 0) {
-        m_tower.setOperatingMode(TOWER_MODE_STANDBY_SPARE);
-        Serial.println("  [MQTT -> TOUR] Mode changé : Veille_Secours (scan passif seul)");
+    } else if (strcasecmp(modeStr, "Veille_Secours") == 0 || strcasecmp(modeStr, "Sommeil_Reserve") == 0) {
+        if (m_tower.setOperatingMode(TOWER_MODE_SLEEP_RESERVE)) {
+            saveNvsConfig();
+            Serial.println("  [MQTT -> TOUR] État : EN SOMMEIL (réserve auto-réveillable, radio BLE coupée)");
+        } else {
+            Serial.println("  ⚠️ [MQTT -> TOUR] Mise en sommeil REFUSÉE : le pool local de prises gérées n'est pas vide !");
+        }
         publishFullStateNow();
     } else if (strcasecmp(modeStr, "Scan_Passif") == 0) {
+        if (m_tower.getOperatingMode() != TOWER_MODE_SLEEP_RESERVE) {
+            m_tower.startPassiveScan();
+        }
         Serial.println("  [MQTT -> TOUR] Rafraîchissement immédiat de l'inventaire Scan Passif demandé");
         publishFullStateNow();
     } else if (strcasecmp(modeStr, "Reboot") == 0) {
@@ -741,7 +705,7 @@ bool SEMTowerMqttNode::extractJsonUint32(const char* json, const char* key, uint
     return true;
 }
 
-void SEMTowerMqttNode::handleJsonConfigUpdate(const char* jsonStr, bool allowWifiSecrets) {
+void SEMTowerMqttNode::handleJsonConfigUpdate(const char* jsonStr, bool allowWifiSecrets, bool ignoreOperatingMode) {
     if (!jsonStr || jsonStr[0] == '\0') return;
 
     bool changed         = false;
@@ -778,7 +742,12 @@ void SEMTowerMqttNode::handleJsonConfigUpdate(const char* jsonStr, bool allowWif
 
     char modeBuf[24] = {0};
     if (extractJsonString(jsonStr, "operating_mode", modeBuf, sizeof(modeBuf)) && modeBuf[0] != '\0') {
-        handleModeCommand(modeBuf);
+        if (ignoreOperatingMode) {
+            Serial.printf("  ℹ️ [CONFIG MQTT] Message Retained sur /config : operating_mode=\"%s\" ignoré (priorité à l'état NVS).\n",
+                          modeBuf);
+        } else {
+            handleModeCommand(modeBuf);
+        }
     }
 
     if (allowWifiSecrets) {
@@ -817,9 +786,9 @@ void SEMTowerMqttNode::processIncomingMessage(const RxMqttMessage& msg) {
     } else if (strcmp(msg.topic, m_topicCmdPollSecSub) == 0) {
         handlePollSecCommand(msg.payload);
     } else if (strcmp(msg.topic, m_topicConfigSub) == 0) {
-        handleJsonConfigUpdate(msg.payload, true);
+        handleJsonConfigUpdate(msg.payload, true, msg.retained);
     } else if (strcmp(msg.topic, m_topicCmdWifiSub) == 0) {
-        handleJsonConfigUpdate(msg.payload, true);
+        handleJsonConfigUpdate(msg.payload, true, false);
     }
 }
 

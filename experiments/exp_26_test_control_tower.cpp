@@ -33,8 +33,6 @@ static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000200,
               "exp_26_test_control_tower.cpp requiert SEMControlTower >= v0.2.0");
 
 static const int      BUTTON_BOOT_PIN  = 0;
-static const char*    FILE_NAME_BANNER = "exp_26_test_control_tower.cpp";
-static const char*    TEST_SUITE_TITLE = "EXPÉRIENCE 26 : CONSOLE SEMControlTower v0.2.0 — SCAN PASSIF BLE & POOL LOCAL";
 
 static const char*    MAC_VELO_HW3     = "a3:00:00:00:45:25";
 static const char*    MAC_THEOULE_HW2  = "94:a9:a8:1a:37:0c";

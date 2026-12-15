@@ -1,10 +1,11 @@
 /**
  * @file SEMControlTower.cpp
- * @brief Implémentation de la Couche 3 SEMControlTower v0.2.0 :
+ * @brief Implémentation de la Couche 3 SEMControlTower v0.2.1 :
  *        - Terminologie technique sobre et standardisée (Pool géré, Prises hors pool / non assignées,
  *          Scan passif BLE type sonar 0 % TX, Canal BLE et Sessions GATT).
- *        - Modes opératoires pilotables : Nominal, Pause GATT temporisée (TTL auto-expirant), Veille/Secours.
- * @version 0.2.0
+ *        - Modes opératoires pilotables : Nominal, Pause GATT temporisée (TTL auto-expirant),
+ *          Sommeil / Réserve dormante auto-réveillable (extinction BLE totale, autorisée uniquement si pool vide).
+ * @version 0.2.1
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
  */
@@ -171,6 +172,10 @@ bool SEMControlTower::begin() {
     }
 
     m_begun = true;
+    if (m_operatingMode == TOWER_MODE_STANDBY_SPARE) {
+        stopPassiveScan();
+        return true;
+    }
     return startPassiveScan();
 }
 
@@ -203,8 +208,20 @@ void SEMControlTower::stopPassiveScan() {
     m_passiveScanActive = false;
 }
 
-void SEMControlTower::setOperatingMode(TowerOperatingMode mode, uint32_t pauseTtlMs) {
+bool SEMControlTower::setOperatingMode(TowerOperatingMode mode, uint32_t pauseTtlMs) {
+    if (mode == TOWER_MODE_STANDBY_SPARE && m_managedCount > 0) {
+        return false; // Sécurité matérielle : mise en sommeil refusée tant que le pool géré n'est pas vide
+    }
+
+    TowerOperatingMode prevMode = m_operatingMode;
     m_operatingMode = mode;
+
+    if (mode == TOWER_MODE_STANDBY_SPARE) {
+        m_pauseStartedMs = 0;
+        stopPassiveScan(); // Sommeil / réserve dormante : extinction complète du scan BLE
+        return true;
+    }
+
     if (mode == TOWER_MODE_PAUSE_GATT_TTL) {
         m_pauseStartedMs  = millis();
         m_pauseDurationMs = (pauseTtlMs >= 10000UL) ? pauseTtlMs : DEFAULT_PAUSE_GATT_TTL_MS;
@@ -214,6 +231,11 @@ void SEMControlTower::setOperatingMode(TowerOperatingMode mode, uint32_t pauseTt
             requestImmediatePollAll();
         }
     }
+
+    if (m_begun && prevMode == TOWER_MODE_STANDBY_SPARE) {
+        startPassiveScan(); // Réveil radio immédiat en sortie de sommeil
+    }
+    return true;
 }
 
 uint32_t SEMControlTower::getRemainingPauseSec() const {
@@ -375,6 +397,14 @@ size_t SEMControlTower::acknowledgeAllAnomalies() {
 bool SEMControlTower::tick(const struct tm& espTime, TowerTickEvent& outEvent) {
     memset(&outEvent, 0, sizeof(outEvent));
     if (!m_begun) return false;
+
+    // En sommeil (réserve dormante auto-réveillable) : radio BLE maintenue totalement au repos
+    if (m_operatingMode == TOWER_MODE_STANDBY_SPARE) {
+        if (m_passiveScanActive || (m_pScan && m_pScan->isScanning())) {
+            stopPassiveScan();
+        }
+        return false;
+    }
 
     uint32_t nowMs = millis();
 
