@@ -1,9 +1,10 @@
 /**
  * @file ManagedSEM6000.cpp
- * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.1 (Architecture Simplifiée & Monotone).
- *        - v0.2.1 : Ajout de acknowledgeAnomaly() permettant d'acquitter en NVS un drapeau d'anomalie
- *                   tout en préservant l'Index Perpétuel courant.
- * @version 0.2.1
+ * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.2 (Architecture Simplifiée, Monotone & Hygiène Matérielle).
+ *        - v0.2.2 : Passe de Remise au Carré sans allocation dynamique (destruction Schedulers internes 0x1400/0x1300,
+ *                   Random=OFF 0x1600/0x1500, Timer=STOP 0x0900/0x0800) + alignement hardware_config (LED Ring, Pmax,
+ *                   HC=OFF, Tarif=0.10 €/kWh) à l'enrôlement, au retour de silence et sur mise à jour de consigne.
+ * @version 0.2.2
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
@@ -29,11 +30,22 @@ ManagedSEM6000::ManagedSEM6000(const char* label,
       m_lastH23(0),
       m_isHw3(false),
       m_settingsCached(false),
+      m_sanitizePending(true),
       m_inGreyZone(false),
       m_cachedMaxPowerW(3680),
       m_totalPollCount(0),
       m_successPollCount(0) {
     memset(m_lastHourlyWh, 0, sizeof(m_lastHourlyWh));
+    memset(&m_lastSanitize, 0, sizeof(m_lastSanitize));
+    memset(&m_desiredHw, 0, sizeof(m_desiredHw));
+    m_desiredHw.configured           = false;
+    m_desiredHw.ledRingEnabled       = true;
+    m_desiredHw.overloadPmaxW        = 3680;
+    m_desiredHw.reducedPeriodEnabled = false;
+    m_desiredHw.standardPriceCents   = 10;
+    m_desiredHw.reducedPriceCents    = 10;
+    m_desiredHw.reducedStartMin      = 22 * 60;
+    m_desiredHw.reducedEndMin        = 6 * 60;
 
     strncpy(m_label, label ? label : "SEM6000", sizeof(m_label) - 1);
     m_label[sizeof(m_label) - 1] = '\0';
@@ -182,26 +194,13 @@ bool ManagedSEM6000::verifyPlugReadyPastBascule(const struct tm& espTm,
     time_t espEpoch = mktime(&tmCopy);
     if (espEpoch <= 0) return false;
 
-    // 1. Lecture préalable de 0x0900 : respect d'un éventuel timer utilisateur futur !
-    //    (Enseignement exp_25_1 : sur HW 3.0, Act reste non nul après expiration naturelle ;
-    //     un timer utilisateur n'est donc réellement actif que si Act != 0 ET cible > espEpoch !)
+    // 1. Lecture préalable de 0x0900 : si un timer parasite avait été armé hors passerelle, on arme une purge complète
     SEMTimerStatus stInit;
     if (m_device.getTimerStatus(stInit) != SEM_OK) {
         return false;
     }
     if (stInit.active && stInit.targetDay >= 1 && stInit.targetMonth >= 1) {
-        struct tm targetUser = {};
-        targetUser.tm_year = (int)(2000 + stInit.targetYear) - 1900;
-        targetUser.tm_mon  = (int)stInit.targetMonth - 1;
-        targetUser.tm_mday = (int)stInit.targetDay;
-        targetUser.tm_hour = (int)stInit.targetHour;
-        targetUser.tm_min  = (int)stInit.targetMin;
-        targetUser.tm_sec  = (int)stInit.targetSec;
-        time_t userTargetEpoch = mktime(&targetUser);
-        if (userTargetEpoch > espEpoch) {
-            outUserTimerActive = true;
-            return true;
-        }
+        m_sanitizePending = true;
     }
 
     // 2. Armement furtif d'une cible à espEpoch + 86400 s (+24 h)
@@ -323,6 +322,167 @@ bool ManagedSEM6000::setRelayStateImmediate(bool turnOn) {
     return ok;
 }
 
+void ManagedSEM6000::setLabel(const char* newLabel) {
+    if (!newLabel || newLabel[0] == '\0') return;
+    strncpy(m_label, newLabel, sizeof(m_label) - 1);
+    m_label[sizeof(m_label) - 1] = '\0';
+}
+
+void ManagedSEM6000::applyFloorIndexWh(uint32_t floorWh) {
+    if (floorWh > m_perpetualIndexWh) {
+        m_perpetualIndexWh = floorWh;
+        if (m_nvsInitialized) {
+            saveToNvs(true);
+        }
+    }
+}
+
+void ManagedSEM6000::setDesiredHardwareConfig(const ManagedHardwareDesired& desired) {
+    bool diff = (!m_desiredHw.configured) ||
+                (m_desiredHw.ledRingEnabled != desired.ledRingEnabled) ||
+                (m_desiredHw.overloadPmaxW != desired.overloadPmaxW) ||
+                (m_desiredHw.reducedPeriodEnabled != desired.reducedPeriodEnabled) ||
+                (m_desiredHw.standardPriceCents != desired.standardPriceCents) ||
+                (m_desiredHw.reducedPriceCents != desired.reducedPriceCents) ||
+                (m_desiredHw.reducedStartMin != desired.reducedStartMin) ||
+                (m_desiredHw.reducedEndMin != desired.reducedEndMin);
+    m_desiredHw = desired;
+    m_desiredHw.configured = true;
+    if (diff) {
+        m_sanitizePending = true;
+    }
+}
+
+void ManagedSEM6000::executeSanitizeAndHardwareSync(const struct tm& freshEsp, ManagedSanitizeReport& outSan) {
+    memset(&outSan, 0, sizeof(outSan));
+    outSan.executedThisCycle = true;
+
+    // 1. Destruction de tous les Schedulers internes (0 allocation dynamique : lecture Page 0 brute + deleteScheduler)
+    uint8_t totalSched = 0;
+    if (m_device.requestSchedulerPage(0, totalSched) == SEM_OK) {
+        if (totalSched == 0) {
+            outSan.schedulersClean = true;
+        } else {
+            for (int guard = 0; guard < 14 && totalSched > 0; guard++) {
+                const uint8_t* rxBuf = nullptr;
+                size_t rxLen = m_device.getLastRxBuffer(&rxBuf);
+                if (!rxBuf || rxLen < 20) break; // En-tête (5 o) + au moins 1 bloc (12 o) + CS + FF FF = 20 o
+                uint8_t victimSlotId = rxBuf[5];
+                if (m_device.deleteScheduler(victimSlotId) == SEM_OK) {
+                    outSan.schedulersPurged++;
+                }
+                delay(35);
+                if (m_device.requestSchedulerPage(0, totalSched) != SEM_OK) {
+                    break;
+                }
+            }
+            outSan.schedulersClean = (totalSched == 0);
+        }
+    }
+
+    // 2. Neutralisation du Mode Aléatoire interne (0 écriture Flash si déjà inactif)
+    SEMRandomConfig rnd = {};
+    if (m_device.getRandomMode(rnd) == SEM_OK) {
+        if (rnd.active) {
+            if (m_device.setRandomMode(false, 0x00, 0, 0, 0, 0) == SEM_OK) {
+                outSan.randomWasDisabled = true;
+                outSan.randomClean       = true;
+            }
+        } else {
+            outSan.randomClean = true;
+        }
+    }
+
+    // 3. Neutralisation du Timer interne (0 écriture si déjà inactif ; recalage RTC après 0x0800 sur HW 3.0)
+    SEMTimerStatus tmr = {};
+    if (m_device.getTimerStatus(tmr) == SEM_OK) {
+        if (tmr.active) {
+            if (m_device.stopTimer() == SEM_OK) {
+                outSan.timerWasStopped = true;
+                outSan.timerClean      = true;
+                if (m_isHw3) {
+                    struct tm nowEsp = freshEsp;
+                    getLocalTime(&nowEsp, 30);
+                    m_device.setDateTime((uint8_t)nowEsp.tm_sec,
+                                         (uint8_t)nowEsp.tm_min,
+                                         (uint8_t)nowEsp.tm_hour,
+                                         (uint8_t)nowEsp.tm_mday,
+                                         (uint8_t)(nowEsp.tm_mon + 1),
+                                         (uint16_t)(nowEsp.tm_year + 1900));
+                }
+            }
+        } else {
+            outSan.timerClean = true;
+        }
+    }
+
+    // 4. Lecture & alignement de la configuration matérielle 0x1000 (LED Ring, Pmax, HC, Tarifs)
+    SEMSettings cfg = {};
+    if (m_device.requestSettings(cfg) == SEM_OK) {
+        outSan.settingsReadOk = true;
+        bool wroteAny = false;
+
+        if (m_desiredHw.configured) {
+            bool curLed = (cfg.ledStatus != 0);
+            if (curLed != m_desiredHw.ledRingEnabled) {
+                if (m_device.setLedRing(m_desiredHw.ledRingEnabled) == SEM_OK) {
+                    wroteAny = true;
+                }
+            }
+
+            uint16_t targetPmax = (m_desiredHw.overloadPmaxW >= 100 && m_desiredHw.overloadPmaxW <= 3680)
+                                      ? m_desiredHw.overloadPmaxW
+                                      : 3680;
+            if (cfg.maxPowerWatts != targetPmax) {
+                if (m_device.setOverloadPower(targetPmax) == SEM_OK) {
+                    wroteAny = true;
+                }
+            }
+
+            bool curHc = (cfg.reducedModeActive != 0);
+            uint16_t sMin = (m_desiredHw.reducedStartMin < 1440) ? m_desiredHw.reducedStartMin : 1320;
+            uint16_t eMin = (m_desiredHw.reducedEndMin < 1440) ? m_desiredHw.reducedEndMin : 360;
+            if (curHc != m_desiredHw.reducedPeriodEnabled ||
+                (m_desiredHw.reducedPeriodEnabled && (cfg.reducedPeriodStart != sMin || cfg.reducedPeriodStop != eMin))) {
+                // Encodage 16 bits Big-Endian en minutes depuis 00:00 (docs/architecture.md § 2.5.8)
+                if (m_device.setReducedPeriod(m_desiredHw.reducedPeriodEnabled ? 1 : 0,
+                                              (uint8_t)(sMin >> 8), (uint8_t)(sMin & 0xFF),
+                                              (uint8_t)(eMin >> 8), (uint8_t)(eMin & 0xFF)) == SEM_OK) {
+                    wroteAny = true;
+                }
+            }
+
+            if (cfg.normalPriceCents != m_desiredHw.standardPriceCents ||
+                cfg.reducedPriceCents != m_desiredHw.reducedPriceCents) {
+                if (m_device.setPrices((float)m_desiredHw.standardPriceCents,
+                                       (float)m_desiredHw.reducedPriceCents) == SEM_OK) {
+                    wroteAny = true;
+                }
+            }
+        }
+
+        if (wroteAny) {
+            outSan.settingsModified = true;
+            delay(35);
+            m_device.requestSettings(cfg);
+        }
+
+        outSan.reportedLedEnabled    = (cfg.ledStatus != 0);
+        outSan.reportedMaxPowerW     = (cfg.maxPowerWatts > 0) ? cfg.maxPowerWatts : 3680;
+        outSan.reportedReducedMode   = (cfg.reducedModeActive != 0);
+        outSan.reportedStdPriceCents = cfg.normalPriceCents;
+        outSan.reportedRedPriceCents = cfg.reducedPriceCents;
+
+        m_cachedMaxPowerW = outSan.reportedMaxPowerW;
+        m_settingsCached  = true;
+    }
+
+    m_lastSanitize = outSan;
+    if (outSan.settingsReadOk && outSan.schedulersClean && outSan.randomClean && outSan.timerClean) {
+        m_sanitizePending = false;
+    }
+}
+
 bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outReport, uint32_t domoticzFloorWh) {
     memset(&outReport, 0, sizeof(outReport));
     m_totalPollCount++;
@@ -380,6 +540,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     outReport.powerWatts      = tel.powerWatts;
     outReport.voltageVolts    = tel.voltageVolts;
     outReport.currentAmperes  = tel.currentAmperes;
+    outReport.frequencyHz     = tel.frequencyHz;
     outReport.rawTotalKwh0400 = tel.totalKwhWh;
 
     // =================================================================================================================
@@ -458,14 +619,27 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     outReport.inGreyZonePriority = m_inGreyZone;
 
     // =================================================================================================================
-    // ÉTAPE 4 — COLLECTE DES PARAMÈTRES (0x1000 en cache) & DE L'HISTORIQUE 24H DÉMASQUÉ (0x0A00)
+    // ÉTAPE 4 — HYGIÈNE & PARAMÈTRES MATÉRIELS (0x1000 / Purge Schedulers, Random, Timer) + HISTORIQUE 24H (0x0A00)
     // =================================================================================================================
-    if (!m_settingsCached) {
-        SEMSettings cfg;
-        if (m_device.requestSettings(cfg) == SEM_OK) {
-            m_cachedMaxPowerW = (cfg.maxPowerWatts > 0) ? cfg.maxPowerWatts : 3680;
-            m_settingsCached  = true;
-        }
+    struct tm nowCheck = freshEsp;
+    time_t nowCheckEp = mktime(&nowCheck);
+    uint32_t previewElapsedSec = 0;
+    if (m_nvsInitialized && m_lastCounterEpoch > 0 && nowCheckEp > 0 && (uint32_t)nowCheckEp >= m_lastCounterEpoch) {
+        previewElapsedSec = (uint32_t)nowCheckEp - m_lastCounterEpoch;
+    }
+    if (previewElapsedSec > m_absenceThresholdSec) {
+        m_sanitizePending = true; // Retour après longue absence : contrôle & purge systématiques
+    }
+
+    if (m_sanitizePending || !m_settingsCached) {
+        executeSanitizeAndHardwareSync(freshEsp, outReport.sanitize);
+    } else {
+        outReport.sanitize                   = m_lastSanitize;
+        outReport.sanitize.executedThisCycle = false;
+        outReport.sanitize.settingsModified  = false;
+        outReport.sanitize.schedulersPurged  = 0;
+        outReport.sanitize.randomWasDisabled = false;
+        outReport.sanitize.timerWasStopped   = false;
     }
     outReport.maxPowerWatts = m_cachedMaxPowerW;
 
@@ -669,6 +843,11 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     // Garde-fou final de monotonie stricte par rapport au plancher Domoticz éventuel
     if (domoticzFloorWh > m_perpetualIndexWh) {
         m_perpetualIndexWh = domoticzFloorWh;
+    }
+
+    if (outReport.indexMode == INDEX_NOMINAL_RAM_RESET) {
+        // Une coupure secteur vient d'être détectée (H[23] effacé en RAM) -> recontrôler la prise au prochain cycle
+        m_sanitizePending = true;
     }
 
     outReport.nvsSavedThisCycle = saveToNvs(forceSave);

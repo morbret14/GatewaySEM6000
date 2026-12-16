@@ -86,7 +86,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="GatewaySEM6000 — Console de Supervision & Gouvernance",
-    version="0.1.2",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -220,6 +220,15 @@ async def api_assign_plug(plug_uid: str, body: Dict[str, Any]) -> JSONResponse:
         target_admin_state=body.get("admin_state"),
     )
     return JSONResponse({"ok": True, "decision": dec})
+
+
+@app.post("/api/plugs/{plug_uid}/relay")
+async def api_plug_relay(plug_uid: str, body: Dict[str, Any]) -> JSONResponse:
+    try:
+        res = controller.send_plug_relay(plug_uid, bool(body.get("on", True)))
+        return JSONResponse({"ok": True, **res})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/plugs/{plug_uid}/rollback")

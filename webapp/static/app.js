@@ -132,8 +132,12 @@ function renderHeaderAndKpis() {
   const managedP = appState.plugs.filter((p) => p.admin_state === "MANAGED").length;
   const discP = appState.plugs.filter((p) => p.admin_state === "DISCOVERED").length;
   const ignP = appState.plugs.filter((p) => p.admin_state === "IGNORED").length;
+  const mainsStr =
+    appState.mains_voltage_v !== null && appState.mains_voltage_v !== undefined
+      ? ` · ⚡ Secteur ${Number(appState.mains_voltage_v).toFixed(1)} V`
+      : "";
   document.getElementById("kpiPlugs").textContent = `${appState.plugs.length}`;
-  document.getElementById("kpiPlugsSub").textContent = `${managedP} gérée(s) · ${discP} découverte(s) · ${ignP} hors périmètre`;
+  document.getElementById("kpiPlugsSub").textContent = `${managedP} gérée(s) · ${discP} découverte(s) · ${ignP} hors périmètre${mainsStr}`;
 
   const recCount = appState.recommendations.length;
   document.getElementById("kpiRecs").textContent = `${recCount}`;
@@ -200,7 +204,16 @@ function renderMatrix() {
   let rowsHtml = "";
   for (const p of filtered) {
     const hwCls = p.hw === "3.0" ? "hw-pill hw3" : "hw-pill";
-    const ledIcon = p.hardware_config?.led_ring_enabled === false ? "🌑 LED off" : "";
+    const repLed = p.hardware_reported?.led_ring_enabled;
+    const desLed = p.hardware_config?.led_ring_enabled;
+    const ledIcon =
+      repLed !== undefined
+        ? repLed
+          ? "💡 LED ON"
+          : "🌑 LED OFF"
+        : desLed === false
+        ? "🌑 LED off (consigne)"
+        : "";
     rowsHtml += `<tr>
       <td class="plug-title-cell">
         <strong data-open-plug="${esc(p.plug_uid)}">${esc(p.friendly_name)}</strong>
@@ -249,8 +262,23 @@ function renderMatrix() {
     let actionCol = "";
     if (p.admin_state === "MANAGED") {
       const tLabel = towerNameByUid(p.assigned_tower_uid);
+      const tel = p.live_telemetry || {};
+      const hasTel = tel.energy_kwh !== undefined || tel.power_w !== undefined;
+      const relayOn = Boolean(tel.relay_on);
+      const liveLine = hasTel
+        ? `<div class="mono" style="font-size:0.78rem;margin-top:3px;color:#cbd5e1;">
+            ⚡ <strong>${Number(tel.power_w || 0).toFixed(1)} W</strong> · ${Number(tel.energy_kwh || 0).toFixed(3)} kWh · ${tel.voltage_v || "—"} V
+           </div>`
+        : `<div class="muted" style="font-size:0.76rem;margin-top:3px;">⏳ 1er relevé GATT &amp; purge en cours…</div>`;
+      const relayBtn = hasTel
+        ? `<button class="btn ${relayOn ? "btn-success" : "btn-secondary"} btn-sm" data-toggle-relay="${esc(p.plug_uid)}" data-next-on="${relayOn ? "0" : "1"}">
+             ${relayOn ? "🟢 Relais ON" : "⚪ Relais OFF"}
+           </button>`
+        : "";
       actionCol = `<div><strong>🗼 ${esc(tLabel)}</strong></div>
-        <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap;">
+        ${liveLine}
+        <div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap;">
+          ${relayBtn}
           <button class="btn btn-secondary btn-sm" data-open-plug="${esc(p.plug_uid)}">⚙️ Fiche / Transférer</button>
         </div>`;
     } else if (p.admin_state === "IGNORED") {
@@ -571,6 +599,50 @@ function drawRssiChartSvg(seriesByTower) {
   svg.innerHTML = out;
 }
 
+function renderModalLiveHardwareBox(p) {
+  const box = document.getElementById("modalLiveHardwareBox");
+  if (!box || !p) return;
+  const tel = p.live_telemetry || {};
+  const rep = p.hardware_reported || {};
+  const des = p.hardware_config || {};
+  const hasTel = tel.power_w !== undefined || tel.energy_kwh !== undefined;
+  const hasRep = rep.led_ring_enabled !== undefined;
+
+  if (p.admin_state !== "MANAGED" && !hasTel && !hasRep) {
+    box.innerHTML = `<div class="muted" style="font-size:0.82rem;">
+      ℹ️ Prise non encore enrôlée en GATT. Dès son affectation à une Tour, celle-ci détruira automatiquement tous les Schedulers/Timers/Random internes, appliquera la consigne LED Ring &amp; Tarif, et créera les widgets dans Domoticz.
+    </div>`;
+    return;
+  }
+
+  const elecHtml = hasTel
+    ? `<strong>${tel.relay_on ? "🟢 Relais ON" : "⚪ Relais OFF"}</strong> · Puissance : <strong>${Number(tel.power_w || 0).toFixed(2)} W</strong> · Index : <strong>${Number(tel.energy_kwh || 0).toFixed(3)} kWh</strong> (${tel.energy_wh || 0} Wh) · Secteur : ${tel.voltage_v || "—"} V / ${Number(tel.current_a || 0).toFixed(3)} A / ${tel.freq_hz || "—"} Hz`
+    : `⏳ En attente du premier relevé GATT par la Tour porteuse…`;
+
+  let ledHtml = "⏳ En attente de lecture 0x1000";
+  if (hasRep) {
+    const syncMatch = Boolean(rep.led_ring_enabled) === Boolean(des.led_ring_enabled);
+    ledHtml = rep.led_ring_enabled
+      ? `💡 Confirmé ON sur la prise${syncMatch ? "" : " (⏳ synchro vers OFF en cours…)"}`
+      : `🌑 Confirmé OFF sur la prise${syncMatch ? "" : " (⏳ synchro vers ON en cours…)"}`;
+  }
+
+  const hygieneHtml = hasRep
+    ? rep.schedulers_clean && rep.random_clean && rep.timer_clean
+      ? `✅ Conforme (0 Scheduler interne · Mode Random OFF · Timer OFF) · Pmax=${rep.overload_pmax_w} W · HC=${rep.reduced_period_enabled ? "ON" : "OFF"} (${Number(rep.standard_eur_per_kwh || 0.1).toFixed(2)} €/kWh)`
+      : `⏳ Nettoyage des automatismes internes en cours…`
+    : `⏳ Sera vérifié dès la 1re session GATT`;
+
+  box.innerHTML = `
+    <div class="op-group-title">État Matériel Réel &amp; Hygiène Confirmés (Lecture GATT)</div>
+    <div style="font-size:0.83rem;line-height:1.55;">
+      <div>⚡ <strong>Mesures live :</strong> ${elecHtml}</div>
+      <div>💡 <strong>Statut Anneau LED :</strong> ${ledHtml}</div>
+      <div>🧹 <strong>Hygiène Automatismes :</strong> ${hygieneHtml}</div>
+    </div>
+  `;
+}
+
 async function openPlugModal(plugUid) {
   const p = appState.plugs.find((x) => x.plug_uid === plugUid);
   if (!p) return;
@@ -578,6 +650,7 @@ async function openPlugModal(plugUid) {
 
   document.getElementById("modalPlugTitle").textContent = p.friendly_name;
   document.getElementById("modalPlugSub").textContent = `UID: ${p.plug_uid} · MAC: ${p.mac} · Hardware ${p.hw}`;
+  renderModalLiveHardwareBox(p);
 
   // Explication détaillée des scores par Tour
   const scoresBox = document.getElementById("modalTowerScores");
@@ -656,6 +729,10 @@ function applySnapshot(snap) {
   renderTowers();
   renderRecommendations();
   populatePolicyFormIfClean();
+  if (currentEditingPlugUid) {
+    const curP = appState.plugs.find((x) => x.plug_uid === currentEditingPlugUid);
+    if (curP) renderModalLiveHardwareBox(curP);
+  }
   if (document.getElementById("tab-policies")?.classList.contains("active")) {
     loadAuditEvents();
   }
@@ -717,6 +794,21 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Clics délégués dans la Matrice Sonar
   document.getElementById("matrixTable").addEventListener("click", async (ev) => {
+    const relBtn = ev.target.closest("[data-toggle-relay]");
+    if (relBtn) {
+      const pUid = relBtn.dataset.toggleRelay;
+      const nextOn = relBtn.dataset.nextOn === "1";
+      relBtn.disabled = true;
+      relBtn.textContent = "⏳ Envoi…";
+      try {
+        await apiPost(`/api/plugs/${encodeURIComponent(pUid)}/relay`, { on: nextOn });
+        showToast(`Ordre relais ${nextOn ? "ON" : "OFF"} envoyé en Priorité 1 BLE.`);
+      } catch (err) {
+        relBtn.disabled = false;
+        showToast(err.message, true);
+      }
+      return;
+    }
     const ignBtn = ev.target.closest("[data-ignore-plug]");
     if (ignBtn) {
       const pUid = ignBtn.dataset.ignorePlug;

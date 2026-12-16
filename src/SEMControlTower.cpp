@@ -1,16 +1,18 @@
 /**
  * @file SEMControlTower.cpp
- * @brief Implémentation de la Couche 3 SEMControlTower v0.2.1 :
+ * @brief Implémentation de la Couche 3 SEMControlTower v0.3.0 :
+ *        - Pool dynamique en SRAM statique (placement new, zéro malloc/new sur le tas, synchronisation Core 0/1).
  *        - Terminologie technique sobre et standardisée (Pool géré, Prises hors pool / non assignées,
  *          Scan passif BLE type sonar 0 % TX, Canal BLE et Sessions GATT).
  *        - Modes opératoires pilotables : Nominal, Pause GATT temporisée (TTL auto-expirant),
  *          Sommeil / Réserve dormante auto-réveillable (extinction BLE totale, autorisée uniquement si pool vide).
- * @version 0.2.1
+ * @version 0.3.0
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
+ * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
  */
 
 #include "SEMControlTower.h"
+#include <new>
 #include <cstring>
 #include <cstdio>
 
@@ -60,11 +62,20 @@ SEMControlTower::SEMControlTower(uint32_t nominalPollPeriodMs, uint32_t advSilen
       m_gattSessionCount(0),
       m_skippedSilentTotal(0) {
     memset(m_slots, 0, sizeof(m_slots));
+    memset(m_ownedStorage, 0, sizeof(m_ownedStorage));
+    memset(m_ownedInUse, 0, sizeof(m_ownedInUse));
     memset(m_unassigned, 0, sizeof(m_unassigned));
 }
 
 SEMControlTower::~SEMControlTower() {
     stopPassiveScan();
+    for (size_t i = 0; i < m_managedCount; i++) {
+        if (m_slots[i].ownedStorageIdx >= 0 && m_slots[i].plug != nullptr) {
+            m_slots[i].plug->~ManagedSEM6000();
+            m_ownedInUse[m_slots[i].ownedStorageIdx] = false;
+            m_slots[i].plug = nullptr;
+        }
+    }
 }
 
 bool SEMControlTower::parseMacStringToLsb(const char* macStr, uint8_t outLsb[6]) {
@@ -128,6 +139,20 @@ bool SEMControlTower::extractSem6000MfgSignature(const uint8_t* payload,
     return false;
 }
 
+int SEMControlTower::findManagedSlotByMac(const char* macStr) const {
+    uint8_t lsb[6] = {0};
+    if (!parseMacStringToLsb(macStr, lsb)) {
+        return -1;
+    }
+    TowerSpinLockGuard lock(&m_scanMux);
+    for (size_t i = 0; i < m_managedCount; i++) {
+        if (memcmp(m_slots[i].macLsb, lsb, 6) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 int SEMControlTower::registerManagedPlug(ManagedSEM6000* plug, uint32_t domoticzFloorWh) {
     if (!plug || m_managedCount >= MAX_MANAGED_PLUGS) {
         return -1;
@@ -138,19 +163,169 @@ int SEMControlTower::registerManagedPlug(ManagedSEM6000* plug, uint32_t domoticz
         return -1;
     }
 
+    int existing = findManagedSlotByMac(plug->getMacAddress());
+    if (existing >= 0) {
+        return existing;
+    }
+
     plug->begin(domoticzFloorWh);
 
+    TowerSpinLockGuard lock(&m_scanMux);
     size_t idx = m_managedCount++;
     ManagedPlugSlot& s = m_slots[idx];
     memset(&s, 0, sizeof(s));
-    s.plug        = plug;
+    s.plug            = plug;
+    s.ownedStorageIdx = -1;
     memcpy(s.macLsb, lsb, 6);
     formatLsbToMacString(lsb, s.macStr);
     s.minRssiDbm  = 0;
     s.maxRssiDbm  = -127;
     s.lastRssiDbm = -127;
+    s.nextPollDueMs = millis() + 1500UL;
 
     return (int)idx;
+}
+
+int SEMControlTower::enrollDynamicPlug(const char* label, const char* macStr, uint32_t domoticzFloorWh) {
+    uint8_t lsb[6] = {0};
+    if (!parseMacStringToLsb(macStr, lsb)) {
+        return -1;
+    }
+
+    char normMac[18] = {0};
+    formatLsbToMacString(lsb, normMac);
+    const char* safeLabel = (label && label[0] != '\0') ? label : normMac;
+
+    int existingIdx = findManagedSlotByMac(normMac);
+    if (existingIdx >= 0) {
+        ManagedSEM6000* p = m_slots[existingIdx].plug;
+        if (p) {
+            p->setLabel(safeLabel);
+            if (domoticzFloorWh > 0) {
+                p->applyFloorIndexWh(domoticzFloorWh);
+            }
+        }
+        return existingIdx;
+    }
+
+    if (m_managedCount >= MAX_MANAGED_PLUGS) {
+        return -1;
+    }
+
+    int freeOwned = -1;
+    for (size_t k = 0; k < MAX_MANAGED_PLUGS; k++) {
+        if (!m_ownedInUse[k]) {
+            freeOwned = (int)k;
+            break;
+        }
+    }
+    if (freeOwned < 0) {
+        return -1;
+    }
+
+    // Construction sur emplacement statique SRAM (placement new, zéro allocation heap) AVANT prise du spinlock
+    m_ownedInUse[freeOwned] = true;
+    ManagedSEM6000* plugPtr = new (m_ownedStorage[freeOwned]) ManagedSEM6000(
+        safeLabel,
+        normMac,
+        (uint32_t)0x00000000UL,
+        3600UL
+    );
+    plugPtr->begin(domoticzFloorWh);
+    plugPtr->requestSanitizeAndConfigSync();
+
+    uint32_t nowMs = millis();
+    int assignedIdx = -1;
+    {
+        TowerSpinLockGuard lock(&m_scanMux);
+        if (m_managedCount >= MAX_MANAGED_PLUGS) {
+            // Repli défensif théorique
+            assignedIdx = -1;
+        } else {
+            size_t idx = m_managedCount++;
+            ManagedPlugSlot& s = m_slots[idx];
+            memset(&s, 0, sizeof(s));
+            s.plug            = plugPtr;
+            s.ownedStorageIdx = freeOwned;
+            memcpy(s.macLsb, lsb, 6);
+            memcpy(s.macStr, normMac, sizeof(normMac));
+            s.minRssiDbm    = 0;
+            s.maxRssiDbm    = -127;
+            s.lastRssiDbm   = -127;
+            s.nextPollDueMs = nowMs + 900UL + (uint32_t)(idx * 600UL);
+
+            // Si la prise était déjà observée dans la table hors pool, transférer immédiatement sa trace radio
+            for (size_t u = 0; u < MAX_UNASSIGNED_PLUGS; u++) {
+                if (m_unassigned[u].inUse && memcmp(m_unassigned[u].macLsb, lsb, 6) == 0) {
+                    s.advSeenEver   = true;
+                    s.advIsHw3      = m_unassigned[u].isHw3;
+                    s.lastRssiDbm   = m_unassigned[u].lastRssiDbm;
+                    s.minRssiDbm    = m_unassigned[u].minRssiDbm;
+                    s.maxRssiDbm    = m_unassigned[u].maxRssiDbm;
+                    s.emaRssiDbm    = m_unassigned[u].emaRssiDbm;
+                    s.advFrameCount = m_unassigned[u].advFrameCount;
+                    s.firstSeenMs   = m_unassigned[u].firstSeenMs;
+                    s.lastSeenMs    = m_unassigned[u].lastSeenMs;
+                    memset(&m_unassigned[u], 0, sizeof(m_unassigned[u]));
+                    break;
+                }
+            }
+            assignedIdx = (int)idx;
+        }
+    }
+
+    if (assignedIdx < 0) {
+        plugPtr->~ManagedSEM6000();
+        m_ownedInUse[freeOwned] = false;
+    }
+    return assignedIdx;
+}
+
+bool SEMControlTower::unenrollManagedPlugByMac(const char* macStr) {
+    uint8_t lsb[6] = {0};
+    if (!parseMacStringToLsb(macStr, lsb)) {
+        return false;
+    }
+
+    ManagedSEM6000* victimPlug = nullptr;
+    int victimOwnedIdx = -1;
+    bool found = false;
+
+    {
+        TowerSpinLockGuard lock(&m_scanMux);
+        for (size_t i = 0; i < m_managedCount; i++) {
+            if (memcmp(m_slots[i].macLsb, lsb, 6) == 0) {
+                victimPlug     = m_slots[i].plug;
+                victimOwnedIdx = m_slots[i].ownedStorageIdx;
+                for (size_t j = i; j + 1 < m_managedCount; j++) {
+                    m_slots[j] = m_slots[j + 1];
+                }
+                memset(&m_slots[m_managedCount - 1], 0, sizeof(ManagedPlugSlot));
+                m_managedCount--;
+                if (m_managedCount == 0) {
+                    m_rrCursor = 0;
+                } else if (m_rrCursor >= m_managedCount) {
+                    m_rrCursor = 0;
+                }
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    // Sauvegarde NVS finale et destruction hors section critique
+    if (victimPlug) {
+        victimPlug->saveToNvs(true);
+        if (victimOwnedIdx >= 0 && (size_t)victimOwnedIdx < MAX_MANAGED_PLUGS) {
+            victimPlug->~ManagedSEM6000();
+            m_ownedInUse[victimOwnedIdx] = false;
+        }
+    }
+    return true;
 }
 
 bool SEMControlTower::begin() {
@@ -344,6 +519,19 @@ bool SEMControlTower::queueRelayCommand(size_t slotIndex, bool turnOn) {
     if (slotIndex >= m_managedCount) return false;
     m_slots[slotIndex].pendingRelayCmd      = true;
     m_slots[slotIndex].pendingRelayTargetOn = turnOn;
+    return true;
+}
+
+bool SEMControlTower::queueRelayCommandByMac(const char* macStr, bool turnOn) {
+    int idx = findManagedSlotByMac(macStr);
+    if (idx < 0) return false;
+    return queueRelayCommand((size_t)idx, turnOn);
+}
+
+bool SEMControlTower::requestImmediatePollSlot(size_t slotIndex) {
+    if (slotIndex >= m_managedCount) return false;
+    m_slots[slotIndex].nextPollDueMs    = millis() + 250UL;
+    m_slots[slotIndex].silentSkipLogged = false;
     return true;
 }
 
@@ -631,6 +819,12 @@ bool SEMControlTower::tick(const struct tm& espTime, TowerTickEvent& outEvent) {
 
     struct tm freshEsp = espTime;
     getLocalTime(&freshEsp, 20);
+
+    if (chosenReason == TOWER_REASON_ADV_RETURN) {
+        // Retour d'annonces BLE après silence / débranchement / coupure / app constructeur :
+        // imposer systématiquement la passe de contrôle & purge (Schedulers=0, Random=OFF, Timer=STOP, LED/Pmax/Tarif)
+        slot.plug->requestSanitizeAndConfigSync();
+    }
 
     bool pollOk = slot.plug->pollCycle(freshEsp, outEvent.pollReport, 0);
     uint32_t tSessionEnd = millis();

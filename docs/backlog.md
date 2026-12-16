@@ -298,6 +298,21 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 3. **Paramétrage matériel interne des prises (`hardware_config`) :** Pilotage de l'anneau LED (`setLedRing`), de $P_{\max}$ et de la politique tarifaire avec défaut adapté à la réforme française à 2 plages HC (**option Heures Creuses désactivée par défaut + tarif pivot `0,10 €/kWh`**).
 4. **Trajectoire en 4 Jalons :** Jalon 1 (Matrice Sonar + Flotte & Paramétrage Tours + Socle Politiques), Jalon 2 (Affectation GATT dynamique & Handover atomique en 3 temps), Jalon 3 (Recommandations explicables & Rollback), Jalon 4 (Autonomie graduée `AUTO_EXECUTE` & Arbitrage `HOLD_DOMOTICZ`).
 
+---
+
+### BKL-011 — Import Rétroactif des Historiques Excel Historiques dans Domoticz (`SQLite`)
+
+* **Statut :** `IDÉE EN MATURATION / NON PRIORITAIRE`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-16`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.2` | `SEMControlTower v0.3.0` | `SEMTowerMqttNode v0.2.0` | `Console Web v0.2.0`.
+  * Domoticz `v2026.3 (build 18349)` (première prise *Théoule* enrôlée et opérationnelle).
+
+#### Besoin & Pistes Techniques à Vérifier
+* **Contexte utilisateur :** Avant la mise en place de la passerelle `GatewaySEM6000`, le suivi des 10 prises SEM6000 était effectué manuellement via l'application constructeur, avec un relevé mensuel consolidé dans un fichier Excel (1 entrée/mois/prise sur plusieurs années).
+* **Objectif :** Pouvoir réinjecter proprement ces consommations mensuelles historiques des dernières années dans la base SQLite de Domoticz (`Meter_Calendar` / tables long terme) afin de retrouver la continuité pluriannuelle dans les graphiques Domoticz sans raccorder artificiellement les anciens index manuels aux nouveaux compteurs perpétuels.
+* **Point de vigilance SQLite Domoticz :** Vérifier si les tables calendrier mensuelles/journalières de Domoticz (`Meter_Calendar`) stockent directement des **quantités consommées par jour/mois** (`Value` / `Counter`) ou un couple `(index début, index fin)` nécessitant le cas échéant un décalage d'index négatif en amont de la date d'enrôlement.
+
+
 
 
 

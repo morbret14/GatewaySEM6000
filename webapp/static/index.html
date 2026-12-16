@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.1.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-icon">🗼</span>
       <div>
-        <h1>GatewaySEM6000 <span class="version-pill">Console v0.1.2</span></h1>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.0</span></h1>
         <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
       </div>
     </div>
@@ -234,7 +234,8 @@
       <div class="modal-body">
         <!-- Bloc A : Explication comparative des Scores par Tour + Courbe RSSI 24h -->
         <div class="modal-section">
-          <h4>1. Bilan Radio Observé &amp; Scores d'Affinité par Tour</h4>
+          <h4>1. Bilan Radio Observé, État Électrique &amp; Hygiène Matérielle</h4>
+          <div id="modalLiveHardwareBox" class="op-group-box" style="margin-bottom:10px;"></div>
           <div id="modalTowerScores" class="tower-scores-list"></div>
           <div class="chart-box">
             <div class="chart-title">Historique RSSI glissant (24 h — seuil GATT en pointillés rouges)</div>
@@ -340,6 +341,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=0.1.2"></script>
+  <script src="/static/app.js?v=0.2.0"></script>
 </body>
 </html>

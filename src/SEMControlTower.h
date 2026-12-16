@@ -1,6 +1,6 @@
 /**
  * @file SEMControlTower.h
- * @brief Couche 3 (v0.2.1) : Tour de contrôle locale gérant un pool de prises Voltcraft SEM6000-FR.
+ * @brief Couche 3 (v0.3.0) : Tour de contrôle locale gérant un pool dynamique (en SRAM statique) de prises Voltcraft SEM6000-FR.
  *
  * Responsabilités principales :
  *   1. Scan Passif BLE Continu (écoute passive type sonar, 0 % TX sur les canaux 37/38/39 hors sessions GATT) :
@@ -25,9 +25,9 @@
  *   - Zéro allocation dynamique dans tick() ni dans le callback NimBLE sur Core 0.
  *   - Synchronisation Core 0 (NimBLE Host) <-> Core 1 (Application) par section critique portMUX_TYPE RAII en SRAM interne.
  *
- * @version 0.2.1
+ * @version 0.3.0
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
+ * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
  */
 
 #ifndef SEM_CONTROL_TOWER_H
@@ -40,15 +40,15 @@
 #include "ManagedSEM6000.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "SEMControlTower v0.2.1 requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000201,
-              "SEMControlTower v0.2.1 requiert ManagedSEM6000 >= v0.2.1");
+              "SEMControlTower v0.3.0 requiert SEM6000Device >= v0.4.1");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000202,
+              "SEMControlTower v0.3.0 requiert ManagedSEM6000 >= v0.2.2");
 
 #define SEM_CONTROL_TOWER_VERSION_MAJOR 0
-#define SEM_CONTROL_TOWER_VERSION_MINOR 2
-#define SEM_CONTROL_TOWER_VERSION_PATCH 1
-#define SEM_CONTROL_TOWER_VERSION_HEX   0x000201
-#define SEM_CONTROL_TOWER_VERSION_STR   "0.2.1"
+#define SEM_CONTROL_TOWER_VERSION_MINOR 3
+#define SEM_CONTROL_TOWER_VERSION_PATCH 0
+#define SEM_CONTROL_TOWER_VERSION_HEX   0x000300
+#define SEM_CONTROL_TOWER_VERSION_STR   "0.3.0"
 
 enum TowerOperatingMode : uint8_t {
     TOWER_MODE_NOMINAL = 0,        // En service : scrutation périodique active + scan passif BLE entre les sessions
@@ -152,10 +152,28 @@ public:
     ~SEMControlTower();
 
     /**
-     * @brief Enregistre une instance statique ManagedSEM6000 dans le pool géré par cette Tour.
+     * @brief Enregistre une instance externe ManagedSEM6000 dans le pool géré par cette Tour.
      * @return Index du slot attribué (0..MAX_MANAGED_PLUGS-1), ou -1 si le pool est plein.
      */
     int registerManagedPlug(ManagedSEM6000* plug, uint32_t domoticzFloorWh = 0);
+
+    /**
+     * @brief Enrôle à chaud (ou met à jour si déjà présente) une prise dans le pool statique pré-alloué
+     *        en SRAM interne (placement new, zéro malloc/new sur le tas, synchronisation atomique Core 0/1).
+     * @return Index du slot (0..MAX_MANAGED_PLUGS-1), ou -1 si le pool est plein / MAC invalide.
+     */
+    int enrollDynamicPlug(const char* label, const char* macStr, uint32_t domoticzFloorWh = 0);
+
+    /**
+     * @brief Retire proprement à chaud une prise du pool géré (sauvegarde NVS finale + destruction placement).
+     */
+    bool unenrollManagedPlugByMac(const char* macStr);
+
+    /**
+     * @brief Recherche l'index d'un slot géré à partir de son adresse MAC (insensible à la casse).
+     * @return Index 0..MAX_MANAGED_PLUGS-1, ou -1 si non trouvée.
+     */
+    int findManagedSlotByMac(const char* macStr) const;
 
     /**
      * @brief Initialise le scanner BLE passif (NimBLEScan) et répartit les échéances initiales du pool.
@@ -187,13 +205,15 @@ public:
     uint32_t getRemainingPauseSec() const;
 
     /**
-     * @brief Place une commande relais ON/OFF en Priorité 1 sur le canal BLE.
+     * @brief Place une commande relais ON/OFF en Priorité 1 sur le canal BLE (par index ou par MAC).
      */
     bool queueRelayCommand(size_t slotIndex, bool turnOn);
+    bool queueRelayCommandByMac(const char* macStr, bool turnOn);
 
     /**
-     * @brief Demande une scrutation immédiate de toutes les prises actives du pool.
+     * @brief Demande une scrutation immédiate d'un slot précis ou de toutes les prises actives du pool.
      */
+    bool requestImmediatePollSlot(size_t slotIndex);
     void requestImmediatePollAll();
 
     /**
@@ -231,6 +251,7 @@ private:
 
     struct ManagedPlugSlot {
         ManagedSEM6000* plug;
+        int             ownedStorageIdx; // -1 si externe, 0..MAX_MANAGED_PLUGS-1 si placement-new interne
         uint8_t         macLsb[6];
         char            macStr[18];
         // Données d'advertising mises à jour sous m_scanMux depuis Core 0 :
@@ -303,6 +324,8 @@ private:
 
     ManagedPlugSlot      m_slots[MAX_MANAGED_PLUGS];
     size_t               m_managedCount;
+    alignas(ManagedSEM6000) uint8_t m_ownedStorage[MAX_MANAGED_PLUGS][sizeof(ManagedSEM6000)];
+    bool                 m_ownedInUse[MAX_MANAGED_PLUGS];
 
     UnassignedPlugEntry  m_unassigned[MAX_UNASSIGNED_PLUGS];
 

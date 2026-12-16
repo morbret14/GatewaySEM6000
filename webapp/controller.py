@@ -114,6 +114,12 @@ class SEMNetworkController:
         self.plug_registry: Dict[str, Dict[str, Any]] = {}  # plug_uid -> registry JSON
         self.plug_hw_desired: Dict[str, Dict[str, Any]] = {}  # plug_uid -> hardware_config
         self.plug_hw_reported: Dict[str, Dict[str, Any]] = {}  # plug_uid -> hardware_config/current
+        self.plug_live_telemetry: Dict[str, Dict[str, Any]] = {}  # plug_uid -> state/telemetry + rx_ts
+        self.plug_availability: Dict[str, str] = {}  # plug_uid -> "online" | "offline"
+        self.plug_observed_relay: Dict[str, str] = {}  # plug_uid -> "ON" | "OFF"
+        self.plug_sanitized_once: Set[str] = set()
+        self._last_mains_voltage_pub_ts: float = 0.0
+        self._mains_voltage_v: Optional[float] = None
         self.decisions: Dict[str, Dict[str, Any]] = {}  # plug_uid -> decision JSON
         self.recommendations: Dict[str, Dict[str, Any]] = {}  # rec_id -> recommendation JSON
         self.policy: Dict[str, Any] = copy.deepcopy(DEFAULT_GLOBAL_POLICY)
@@ -210,11 +216,15 @@ class SEMNetworkController:
                     ("sem6000/plugs/+/registry", 1),
                     ("sem6000/plugs/+/hardware_config", 1),
                     ("sem6000/plugs/+/hardware_config/current", 1),
+                    ("sem6000/plugs/+/availability", 1),
+                    ("sem6000/plugs/+/state/relay", 1),
+                    ("sem6000/plugs/+/state/telemetry", 1),
                     ("sem6000/policies/global", 1),
                     ("sem6000/recommendations/+", 1),
                     ("sem6000/decisions/assignments/+", 1),
                 ]
             )
+            self._publish_mains_voltage_autodiscovery()
             self.store.add_audit_event(
                 pillar="OBSERVED",
                 category="BROKER_CONNECTED",
@@ -248,7 +258,7 @@ class SEMNetworkController:
             if len(parts) >= 4 and parts[0] == "sem6000" and parts[1] == "plugs":
                 plug_uid = parts[2]
                 sub = "/".join(parts[3:])
-                self._handle_plug_message(plug_uid, sub, raw)
+                self._handle_plug_message(plug_uid, sub, raw, now, is_retained=bool(msg.retain))
                 return
 
             # 3. Politique Globale : sem6000/policies/global
@@ -443,8 +453,12 @@ class SEMNetworkController:
         elif sub == "passive_scan" and raw:
             data = json.loads(raw)
             unassigned = data.get("unassigned", [])
+            managed = data.get("managed", [])
             scan_active = data.get("ble_scan_active", True)
             if isinstance(unassigned, list):
+                combined_obs = [x for x in (managed if isinstance(managed, list) else []) if isinstance(x, dict)] + [
+                    x for x in unassigned if isinstance(x, dict)
+                ]
                 with self._lock:
                     t = self._ensure_tower_slot(tower_uid)
                     t_mode = str(
@@ -457,10 +471,10 @@ class SEMNetworkController:
                     t["unassigned_count"] = int(data.get("unassigned_count", len(unassigned)))
                     t["last_seen_ts"] = now
 
-                if not is_sleeping:
-                    self.store.record_rssi_batch(tower_uid, unassigned)
+                if not is_sleeping and combined_obs:
+                    self.store.record_rssi_batch(tower_uid, combined_obs)
                     with self._lock:
-                        for item in unassigned:
+                        for item in combined_obs:
                             mac = normalize_mac(str(item.get("mac", "")))
                             if not mac:
                                 continue
@@ -491,14 +505,61 @@ class SEMNetworkController:
             self._notify_sse("passive_scan")
 
         elif sub in ("assigned_pool", "active_pool"):
-            arr = json.loads(raw) if raw else []
-            if isinstance(arr, list):
-                with self._lock:
-                    t = self._ensure_tower_slot(tower_uid)
-                    t[sub] = arr
-                self._notify_sse("tower_pool")
+            parsed = json.loads(raw) if raw else []
+            arr = parsed.get("plugs", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+            with self._lock:
+                t = self._ensure_tower_slot(tower_uid)
+                t[sub] = arr
+            self._notify_sse("tower_pool")
 
-    def _handle_plug_message(self, plug_uid: str, sub: str, raw: str) -> None:
+    def _publish_mains_voltage_autodiscovery(self) -> None:
+        """Déclare dans Domoticz v2026.3 l'unique capteur consolidé 'Réseau Électrique - Tension Secteur (V)'."""
+        cfg = {
+            "name": "Réseau Électrique - Tension Secteur",
+            "unique_id": "sem6000_mains_grid_voltage",
+            "state_topic": "sem6000/network/state/mains_voltage_v",
+            "unit_of_measurement": "V",
+            "device_class": "voltage",
+            "state_class": "measurement",
+            "device": {
+                "identifiers": ["sem6000_mains_grid"],
+                "name": "Réseau Électrique SEM6000",
+                "model": "Tension Secteur Consolidée",
+                "manufacturer": "GatewaySEM6000",
+            },
+        }
+        self._publish_json("homeassistant/sensor/sem6000_mains_grid/voltage/config", cfg, retain=True)
+
+    def _recompute_and_publish_mains_voltage(self, now: float) -> None:
+        voltages: List[float] = []
+        with self._lock:
+            for p_uid, tel in self.plug_live_telemetry.items():
+                rx_ts = float(tel.get("_rx_ts", 0.0))
+                v = float(tel.get("voltage_v", 0))
+                avail = self.plug_availability.get(p_uid, "online")
+                if avail == "online" and (now - rx_ts) <= 180.0 and 150.0 <= v <= 275.0:
+                    voltages.append(v)
+            if not voltages:
+                self._mains_voltage_v = None
+                return
+            avg_v = round(sum(voltages) / len(voltages), 1)
+            self._mains_voltage_v = avg_v
+            if (now - self._last_mains_voltage_pub_ts) < 15.0:
+                return
+            self._last_mains_voltage_pub_ts = now
+
+        # Publication en retain=False pour que Domoticz MQTTAutoDiscover.cpp:3652 enregistre chaque point !
+        self._publish_raw("sem6000/network/state/mains_voltage_v", f"{avg_v:.1f}", retain=False, qos=0)
+
+    def _handle_plug_message(
+        self,
+        plug_uid: str,
+        sub: str,
+        raw: str,
+        now: float,
+        *,
+        is_retained: bool = False,
+    ) -> None:
         if sub == "registry":
             with self._lock:
                 if not raw:
@@ -514,7 +575,7 @@ class SEMNetworkController:
                                 "plug_uid": plug_uid,
                                 "mac": mac,
                                 "hw": str(data.get("hw", "?")),
-                                "first_seen_ts": time.time(),
+                                "first_seen_ts": now,
                                 "last_seen_ts": 0.0,
                             },
                         )
@@ -529,12 +590,94 @@ class SEMNetworkController:
             self._notify_sse("plug_hw_config")
 
         elif sub == "hardware_config/current":
+            log_ev = None
             with self._lock:
                 if not raw:
                     self.plug_hw_reported.pop(plug_uid, None)
                 else:
-                    self.plug_hw_reported[plug_uid] = json.loads(raw)
+                    rep = json.loads(raw)
+                    self.plug_hw_reported[plug_uid] = rep
+                    first_seen = plug_uid not in self.plug_sanitized_once
+                    self.plug_sanitized_once.add(plug_uid)
+                    san_action = bool(
+                        rep.get("settings_modified")
+                        or int(rep.get("schedulers_purged", 0)) > 0
+                        or rep.get("random_was_disabled")
+                        or rep.get("timer_was_stopped")
+                    )
+                    if not is_retained and (san_action or (first_seen and rep.get("sanitized_this_cycle"))):
+                        fname = self.plug_registry.get(plug_uid, {}).get("friendly_name", plug_uid)
+                        t_uid = str(rep.get("tower_uid", "tower"))
+                        t_name = self.towers.get(t_uid, {}).get("friendly_name", t_uid)
+                        led_s = "ON" if rep.get("led_ring_enabled") else "OFF"
+                        hc_s = "ON" if rep.get("reduced_period_enabled") else "OFF"
+                        pmax = rep.get("overload_pmax_w", 3680)
+                        price = float(rep.get("standard_eur_per_kwh", 0.10))
+                        purged = int(rep.get("schedulers_purged", 0))
+                        rnd_txt = "coupé->OFF" if rep.get("random_was_disabled") else ("OFF" if rep.get("random_clean") else "?")
+                        tmr_txt = "stoppé->OFF" if rep.get("timer_was_stopped") else ("OFF" if rep.get("timer_clean") else "?")
+                        log_ev = (
+                            t_uid,
+                            f"Prise '{fname}' ({plug_uid}) contrôlée par {t_name} : "
+                            f"LED={led_s}, Pmax={pmax}W, HC={hc_s}, tarif={price:.2f} €/kWh | "
+                            f"Hygiène : Schedulers=0 (purgés={purged}), Random={rnd_txt}, Timer={tmr_txt}.",
+                            rep,
+                        )
+            if log_ev:
+                ev = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="PLUG_HARDWARE_SYNCED",
+                    actor=log_ev[0],
+                    target_uid=plug_uid,
+                    summary_fr=log_ev[1],
+                    details=log_ev[2],
+                )
+                self._publish_json("sem6000/events/governance", ev, retain=False)
             self._notify_sse("plug_hw_config")
+
+        elif sub == "availability":
+            with self._lock:
+                self.plug_availability[plug_uid] = raw.lower() if raw else "offline"
+            self._notify_sse("plug_availability")
+
+        elif sub == "state/relay" and raw:
+            val = raw.upper()
+            should_log = False
+            fname = plug_uid
+            with self._lock:
+                prev = self.plug_observed_relay.get(plug_uid)
+                self.plug_observed_relay[plug_uid] = val
+                fname = self.plug_registry.get(plug_uid, {}).get("friendly_name", plug_uid)
+                if prev is not None and prev != val and not is_retained:
+                    should_log = True
+            if should_log:
+                ev = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="PLUG_RELAY_OBSERVED",
+                    actor=plug_uid,
+                    target_uid=plug_uid,
+                    summary_fr=f"Prise '{fname}' ({plug_uid}) : état physique du relais confirmé à '{val}'.",
+                )
+                self._publish_json("sem6000/events/governance", ev, retain=False)
+            self._notify_sse("plug_relay")
+
+        elif sub == "state/telemetry" and raw:
+            data = json.loads(raw)
+            data["_rx_ts"] = now
+            with self._lock:
+                self.plug_live_telemetry[plug_uid] = data
+                if "relay_on" in data:
+                    self.plug_observed_relay.setdefault(plug_uid, "ON" if data["relay_on"] else "OFF")
+                if data.get("hw"):
+                    mac = normalize_mac(str(data.get("mac", "")))
+                    if mac:
+                        meta = self.plug_meta_seen.setdefault(
+                            plug_uid,
+                            {"plug_uid": plug_uid, "mac": mac, "hw": str(data["hw"]), "first_seen_ts": now, "last_seen_ts": now},
+                        )
+                        meta["hw"] = str(data["hw"])
+            self._recompute_and_publish_mains_voltage(now)
+            self._notify_sse("plug_telemetry")
 
     # ------------------------------------------------------------------
     # Construction de l'État Consolidé (4 Piliers) pour l'API & SSE
@@ -568,6 +711,9 @@ class SEMNetworkController:
             reg_copy = copy.deepcopy(self.plug_registry)
             hw_des_copy = copy.deepcopy(self.plug_hw_desired)
             hw_rep_copy = copy.deepcopy(self.plug_hw_reported)
+            live_tel_copy = copy.deepcopy(self.plug_live_telemetry)
+            avail_copy = copy.deepcopy(self.plug_availability)
+            mains_v = self._mains_voltage_v
             dec_copy = copy.deepcopy(self.decisions)
             rec_copy = copy.deepcopy(self.recommendations)
 
@@ -699,6 +845,8 @@ class SEMNetworkController:
                     "per_tower": per_tower,
                     "hardware_config": hw_cfg,
                     "hardware_reported": hw_rep_copy.get(p_uid, {}),
+                    "live_telemetry": live_tel_copy.get(p_uid, {}),
+                    "availability": avail_copy.get(p_uid, "unknown"),
                     "decision": dec,
                 }
             )
@@ -739,6 +887,7 @@ class SEMNetworkController:
             "plugs": plugs_out,
             "policy": policy,
             "recommendations": open_recs,
+            "mains_voltage_v": mains_v,
         }
 
     # ------------------------------------------------------------------
@@ -1382,6 +1531,25 @@ class SEMNetworkController:
         self._publish_json("sem6000/events/governance", ev, retain=False)
         self._notify_sse("decisions_updated")
         return dec_obj
+
+    def send_plug_relay(self, plug_uid: str, turn_on: bool, *, actor: str = "admin") -> Dict[str, Any]:
+        with self._lock:
+            dec = self.decisions.get(plug_uid, {})
+            reg = self.plug_registry.get(plug_uid, {})
+        if dec.get("admin_state") != "MANAGED" or not dec.get("assigned_tower_uid"):
+            raise ValueError("Seule une prise actuellement Gérée par une Tour peut être commutée.")
+        cmd = "ON" if turn_on else "OFF"
+        fname = reg.get("friendly_name", plug_uid)
+        self._publish_raw(f"sem6000/plugs/{plug_uid}/cmd/relay", cmd, retain=False, qos=1)
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="PLUG_RELAY_COMMAND",
+            actor=actor,
+            target_uid=plug_uid,
+            summary_fr=f"Ordre relais '{cmd}' envoyé à la prise '{fname}' ({plug_uid}).",
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        return {"plug_uid": plug_uid, "command": cmd}
 
     def rollback_plug_decision(self, plug_uid: str) -> Dict[str, Any]:
         with self._lock:

@@ -11,9 +11,9 @@
  *          - Scan Passif BLE continu (0 % TX) remontant dans Domoticz les prises SEM6000 détectées à portée.
  *
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.1 (MANAGED_SEM6000_VERSION_HEX >= 0x000201)
- * @requires SEMControlTower >= v0.2.1 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201)
- * @requires SEMTowerMqttNode >= v0.1.3 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000103)
+ * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
+ * @requires SEMControlTower >= v0.3.0 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300)
+ * @requires SEMTowerMqttNode >= v0.2.0 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000200)
  */
 
 #include <Arduino.h>
@@ -28,12 +28,12 @@
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
               "exp_27_first_tower_domoticz.cpp requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000201,
-              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.1");
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000201,
-              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.2.1");
-static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000103,
-              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.1.3");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000202,
+              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.2");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300,
+              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.0");
+static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000200,
+              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.0");
 
 #ifndef WIFI_SSID_2
 #define WIFI_SSID_2     ""
@@ -130,6 +130,27 @@ static void printTowerDiagnostics() {
                   (unsigned long)st.totalSem6000FramesMatched,
                   (unsigned)g_tower.getManagedCount());
 
+    size_t mCount = g_tower.getManagedCount();
+    if (mCount > 0) {
+        Serial.println("  --------------------------------------------------------------------------------------------------------------");
+        Serial.printf("     PRISES DU POOL GÉRÉ EN GATT PAR CETTE TOUR (%u prise(s))\n", (unsigned)mCount);
+        for (size_t i = 0; i < mCount; i++) {
+            TowerManagedStatus ms;
+            if (!g_tower.getManagedSlotStatus(i, ms)) continue;
+            uint32_t ageS = (ms.lastSeenAgeMs == UINT32_MAX) ? 9999UL : (ms.lastSeenAgeMs / 1000UL);
+            Serial.printf("       *%02u | %-18s | MAC=%s | HW %s | RSSI=%4d dBm (moy %5.1f) | Index=%7lu Wh | Âge=%lus%s\n",
+                          (unsigned)(i + 1),
+                          ms.label,
+                          ms.mac,
+                          ms.advIsHw3 ? "3.0" : "2.0",
+                          (int)ms.lastRssiDbm,
+                          ms.avgRssiDbm,
+                          (unsigned long)ms.perpetualIndexWh,
+                          (unsigned long)ageS,
+                          ms.inGreyZone ? " [ZONE_GRISE]" : "");
+        }
+    }
+
     TowerUnassignedPlug unassigned[SEMControlTower::MAX_UNASSIGNED_PLUGS];
     size_t uCount = 0;
     g_tower.getUnassignedPlugsSnapshot(unassigned, SEMControlTower::MAX_UNASSIGNED_PLUGS, uCount);
@@ -173,7 +194,7 @@ void setup() {
     delay(400);
 
     Serial.println("\n##############################################################################################################");
-    Serial.println(" 🗼 DÉMARRAGE AUTONOME — EXPÉRIENCE 27 : PREMIÈRE TOUR PLUG & PLAY DANS DOMOTICZ v2026.3 (0 PRISE AU POOL)");
+    Serial.println(" 🗼 DÉMARRAGE AUTONOME — TOUR DE CONTRÔLE SEMControlTower v0.3.0 / SEMTowerMqttNode v0.2.0 (POOL DYNAMIQUE)");
     Serial.println("##############################################################################################################");
 
     SEMTowerBootstrapSeed seed = {};
@@ -252,12 +273,57 @@ void loop() {
         if (ev.type == TOWER_EVENT_UNASSIGNED_SEEN) {
             Serial.printf("  [%s] [SCAN PASSIF] Nouvelle prise SEM6000 hors pool détectée : MAC=%s | HW %s | %d dBm\n",
                           ts, ev.targetMac, ev.targetIsHw3 ? "3.0" : "2.0", (int)ev.advRssiDbm);
-            g_mqttNode.publishFullStateNow();
         } else if (ev.type == TOWER_EVENT_OP_MODE_CHANGED) {
             Serial.printf("  [%s] [MODE TOUR] Fin automatique de temporisation -> retour au mode %s\n",
                           ts, modeToStr(ev.newMode));
-            g_mqttNode.publishFullStateNow();
+        } else if (ev.type == TOWER_EVENT_RELAY_EXECUTED) {
+            Serial.printf("  [%s] ⚡ [RELAIS] \"%s\" (%s) -> %s (%s en %lu ms)\n",
+                          ts,
+                          ev.targetLabel,
+                          ev.targetMac,
+                          ev.relayTargetState ? "ON" : "OFF",
+                          ev.relayCommandSuccess ? "OK" : "ÉCHEC",
+                          (unsigned long)ev.sessionDurationMs);
+        } else if (ev.type == TOWER_EVENT_ADV_RETURN_SEEN) {
+            Serial.printf("  [%s] 🔔 [RETOUR BLE] \"%s\" (%s) de nouveau entendue (%d dBm) -> Contrôle d'hygiène programmé !\n",
+                          ts, ev.targetLabel, ev.targetMac, (int)ev.advRssiDbm);
+        } else if (ev.type == TOWER_EVENT_POLL_SKIPPED_SILENT) {
+            Serial.printf("  [%s] 🔇 [SILENCE BLE] \"%s\" (%s) non reçue récemment -> Session GATT évitée (0 ms)\n",
+                          ts, ev.targetLabel, ev.targetMac);
+        } else if (ev.type == TOWER_EVENT_POLL_COMPLETED) {
+            const ManagedPollReport& r = ev.pollReport;
+            if (r.pollSuccess) {
+                Serial.printf("  [%s] 📊 [POLL OK] \"%s\" (%s, HW %s) en %lu ms | Relais=%s | P=%.2f W | Index=%lu Wh (%.3f kWh) | U=%u V | f=%u Hz\n",
+                              ts,
+                              ev.targetLabel,
+                              ev.targetMac,
+                              r.isHw3 ? "3.0" : "2.0",
+                              (unsigned long)ev.sessionDurationMs,
+                              r.relayOn ? "ON " : "OFF",
+                              r.powerWatts,
+                              (unsigned long)r.perpetualIndexWh,
+                              (double)r.perpetualIndexWh / 1000.0,
+                              (unsigned)r.voltageVolts,
+                              (unsigned)r.frequencyHz);
+                if (r.sanitize.executedThisCycle) {
+                    Serial.printf("       🧹 [HYGIÈNE & CONFIG] LED=%s | Pmax=%uW | HC=%s | Tarif=%uc | SchedPurgés=%u (Clean=%s) | Random=%s | Timer=%s\n",
+                                  r.sanitize.reportedLedEnabled ? "ON" : "OFF",
+                                  (unsigned)r.sanitize.reportedMaxPowerW,
+                                  r.sanitize.reportedReducedMode ? "ON" : "OFF",
+                                  (unsigned)r.sanitize.reportedStdPriceCents,
+                                  (unsigned)r.sanitize.schedulersPurged,
+                                  r.sanitize.schedulersClean ? "OUI" : "NON",
+                                  r.sanitize.randomClean ? "OFF" : "?",
+                                  r.sanitize.timerClean ? "OFF" : "?");
+                }
+            } else {
+                Serial.printf("  [%s] ⚠️ [POLL ÉCHEC] \"%s\" (%s) après %lu ms\n",
+                              ts, ev.targetLabel, ev.targetMac, (unsigned long)ev.sessionDurationMs);
+            }
         }
+
+        // Propagation systématique de l'événement vers Mosquitto / Domoticz / Console Web
+        g_mqttNode.notifyTowerEvent(ev);
     }
 
     // 3. Automate réseau MQTT & Auto-Discovery Domoticz

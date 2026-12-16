@@ -1,6 +1,7 @@
 /**
  * @file ManagedSEM6000.h
- * @brief Couche 2 (v0.2.1) : Architecture simplifiée et déterministe d'Index Perpétuel Monotone
+ * @brief Couche 2 (v0.2.2) : Architecture simplifiée et déterministe d'Index Perpétuel Monotone
+ *        + Passe d'Hygiène & Configuration Matérielle (Sanitization Schedulers/Random/Timer & LED/Pmax/Tarif)
  *        pour prises Voltcraft SEM6000-FR Bi-Génération (HW 2.0 / FW 1.24 & HW 3.0 / FW 1.30).
  *
  * Principes directeurs (SSOT docs/architecture.md Section 3) :
@@ -21,7 +22,7 @@
  *   - Zéro usage de la classe Arduino String (buffers fixes char[] exclusivement).
  *   - Zéro allocation dynamique dans pollCycle().
  *
- * @version 0.2.1
+ * @version 0.2.2
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
@@ -34,13 +35,13 @@
 #include "SEM6000Device.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "ManagedSEM6000 v0.2.1 requiert SEM6000Device >= v0.4.1");
+              "ManagedSEM6000 v0.2.2 requiert SEM6000Device >= v0.4.1");
 
 #define MANAGED_SEM6000_VERSION_MAJOR 0
 #define MANAGED_SEM6000_VERSION_MINOR 2
-#define MANAGED_SEM6000_VERSION_PATCH 1
-#define MANAGED_SEM6000_VERSION_HEX   0x000201
-#define MANAGED_SEM6000_VERSION_STR   "0.2.1"
+#define MANAGED_SEM6000_VERSION_PATCH 2
+#define MANAGED_SEM6000_VERSION_HEX   0x000202
+#define MANAGED_SEM6000_VERSION_STR   "0.2.2"
 
 enum ManagedLoadState : uint8_t {
     LOAD_NOMINAL = 0,
@@ -66,30 +67,60 @@ enum ManagedIndexMode : uint8_t {
     INDEX_NEEDS_DECISION      // Rupture critique d'historique détectée (Point C : ex. recul de totalKwhWh)
 };
 
+struct ManagedHardwareDesired {
+    bool     configured;            // true dès qu'une consigne hardware_config est fournie
+    bool     ledRingEnabled;        // Autoriser l'anneau LED de la prise
+    uint16_t overloadPmaxW;         // 100..3680 W (défaut 3680 W)
+    bool     reducedPeriodEnabled;  // false par défaut (réforme HC France à 2 créneaux)
+    uint8_t  standardPriceCents;    // 10 par défaut (0.10 €/kWh)
+    uint8_t  reducedPriceCents;     // 10 par défaut (0.10 €/kWh)
+    uint16_t reducedStartMin;       // Minutes depuis 00:00 (ex. 22h00 = 1320)
+    uint16_t reducedEndMin;         // Minutes depuis 00:00 (ex. 06h00 = 360)
+};
+
+struct ManagedSanitizeReport {
+    bool     executedThisCycle;     // true si la passe d'hygiène & config a tourné durant ce poll
+    bool     settingsReadOk;        // true si requestSettings (0x1000) a réussi
+    bool     settingsModified;      // true si au moins un registre 0x1000/0x0500/0x0F00 a été corrigé
+    uint8_t  schedulersPurged;      // Nombre de schedulers internes détruits ce cycle
+    bool     schedulersClean;       // true si 0 scheduler interne restant confirmé
+    bool     randomWasDisabled;     // true si le mode Random était actif et a été coupé ce cycle
+    bool     randomClean;           // true si mode Random confirmé INACTIF
+    bool     timerWasStopped;       // true si un Timer interne actif a été stoppé ce cycle
+    bool     timerClean;            // true si Timer interne confirmé INACTIF
+    bool     reportedLedEnabled;    // État réel relu dans 0x1000 (ledStatus != 0)
+    uint16_t reportedMaxPowerW;     // Seuil Pmax réel relu dans 0x1000
+    bool     reportedReducedMode;   // Mode HC interne relu dans 0x1000
+    uint8_t  reportedStdPriceCents; // Tarif normal relu dans 0x1000 (centimes/kWh)
+    uint8_t  reportedRedPriceCents; // Tarif réduit relu dans 0x1000 (centimes/kWh)
+};
+
 struct ManagedPollReport {
-    bool              pollSuccess;
-    bool              isHw3;
-    bool              inGreyZonePriority;
-    ManagedSyncStatus syncStatus;
-    ManagedIndexMode  indexMode;
-    bool              nvsSavedThisCycle;
-    bool              needsUserDecision;
-    bool              relayOn;
-    float             powerWatts;
-    uint8_t           voltageVolts;
-    float             currentAmperes;
-    uint16_t          maxPowerWatts;
-    float             loadPercent;
-    ManagedLoadState  loadState;
-    uint32_t          rawTotalKwh0400;
-    uint16_t          rawH22Wh;
-    uint16_t          rawH23Wh;
-    uint32_t          rawSum24hWh;
-    uint32_t          rawPlugApparentWh;
-    int32_t           deltaWhThisCycle;
-    uint32_t          perpetualIndexWh;
-    uint32_t          elapsedSinceLastCounterSec;
-    int32_t           plugDriftAtUnblockSec;
+    bool                  pollSuccess;
+    bool                  isHw3;
+    bool                  inGreyZonePriority;
+    ManagedSyncStatus     syncStatus;
+    ManagedIndexMode      indexMode;
+    bool                  nvsSavedThisCycle;
+    bool                  needsUserDecision;
+    bool                  relayOn;
+    float                 powerWatts;
+    uint8_t               voltageVolts;
+    float                 currentAmperes;
+    uint8_t               frequencyHz;
+    uint16_t              maxPowerWatts;
+    float                 loadPercent;
+    ManagedLoadState      loadState;
+    uint32_t              rawTotalKwh0400;
+    uint16_t              rawH22Wh;
+    uint16_t              rawH23Wh;
+    uint32_t              rawSum24hWh;
+    uint32_t              rawPlugApparentWh;
+    int32_t               deltaWhThisCycle;
+    uint32_t              perpetualIndexWh;
+    uint32_t              elapsedSinceLastCounterSec;
+    int32_t               plugDriftAtUnblockSec;
+    ManagedSanitizeReport sanitize;
 };
 
 class ManagedSEM6000 {
@@ -160,6 +191,30 @@ public:
      */
     bool setRelayStateImmediate(bool turnOn);
 
+    /**
+     * @brief Met à jour le libellé humain de la prise (zéro allocation).
+     */
+    void setLabel(const char* newLabel);
+
+    /**
+     * @brief Garantit que l'Index Perpétuel est au moins égal au plancher fourni (ex. energy_mirror MQTT).
+     */
+    void applyFloorIndexWh(uint32_t floorWh);
+
+    /**
+     * @brief Définit la configuration matérielle désirée (LED Ring, Pmax, Tarif 0.10 €/kWh, HC=OFF)
+     *        et arme une passe de vérification/synchronisation au prochain cycle GATT.
+     */
+    void setDesiredHardwareConfig(const ManagedHardwareDesired& desired);
+
+    /**
+     * @brief Arme explicitement une passe complète d'hygiène (destruction Schedulers, Random=OFF, Timer=STOP)
+     *        et de synchronisation matérielle lors du prochain pollCycle() (enrôlement, retour d'absence, etc.).
+     */
+    void requestSanitizeAndConfigSync() { m_sanitizePending = true; }
+    bool isSanitizePending() const { return m_sanitizePending; }
+    const ManagedSanitizeReport& getLastSanitizeReport() const { return m_lastSanitize; }
+
     // --- Accesseurs constants (zéro String) ---
     const char* getLabel() const { return m_label; }
     const char* getMacAddress() const { return m_mac; }
@@ -200,15 +255,19 @@ private:
     uint16_t      m_lastH23;
     uint16_t      m_lastHourlyWh[24]; // Empreinte des 24 slots pour détecter sans horloge tout glissement HW 2.0
 
-    // État volatile d'ordonnancement
-    bool          m_isHw3;
-    bool          m_settingsCached;
-    bool          m_inGreyZone;
-    uint16_t      m_cachedMaxPowerW;
-    uint32_t      m_totalPollCount;
-    uint32_t      m_successPollCount;
+    // État volatile d'ordonnancement & d'hygiène matérielle
+    bool                   m_isHw3;
+    bool                   m_settingsCached;
+    bool                   m_sanitizePending;
+    bool                   m_inGreyZone;
+    uint16_t               m_cachedMaxPowerW;
+    uint32_t               m_totalPollCount;
+    uint32_t               m_successPollCount;
+    ManagedHardwareDesired m_desiredHw;
+    ManagedSanitizeReport  m_lastSanitize;
 
     void buildNvsNamespaceFromMac(const char* mac);
+    void executeSanitizeAndHardwareSync(const struct tm& freshEsp, ManagedSanitizeReport& outSan);
     bool verifyPlugReadyPastBascule(const struct tm& espTm,
                                     bool currentRelayOn,
                                     bool& outPlugPastOrAmnesic,
