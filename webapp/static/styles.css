@@ -247,6 +247,17 @@ code, .mono {
   color: #fff;
 }
 
+.sort-select {
+  background: var(--bg-panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
 .btn {
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -551,9 +562,64 @@ code, .mono {
 label {
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
   gap: 4px;
   font-size: 0.8rem;
   color: #cbd5e1;
+}
+
+label > input,
+label > select {
+  margin-top: auto;
+  width: 100%;
+}
+
+.checkbox-inline input {
+  width: auto;
+  margin-top: 0;
+}
+
+.pin-form-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pin-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.single-line-label {
+  display: block;
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .single-line-label {
+    white-space: normal;
+  }
+}
+
+.pin-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+#parkPinInput {
+  width: 170px;
+}
+
+.pin-actions-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 input[type="text"],
@@ -877,4 +943,37 @@ legend {
 .toast.error {
   border-color: var(--bad);
   color: #fecaca;
+}
+
+.ota-progress-box {
+  background: var(--bg-card);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  font-size: 0.8rem;
+}
+
+.ota-progress-box.error {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: var(--bad-bg);
+}
+
+.ota-progress-box.done {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: var(--ok-bg);
+}
+
+.ota-bar-track {
+  height: 7px;
+  background: #0b1120;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.ota-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
 }

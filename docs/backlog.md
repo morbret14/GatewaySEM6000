@@ -24,14 +24,16 @@ Ce document constitue la **mémoire vivante et horodatée des idées, scénarios
 | :--- | :--- | :--- | :---: | :---: |
 | **[BKL-001](#bkl-001--scène-1--prise--kidnappée--absence-anormale--arbitrage-hold_domoticz)** | Scène 1 : Prise « Kidnappée » / Absence anormale & Arbitrage `HOLD_DOMOTICZ` à 3 compartiments | Résilience & Intégrité Index | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
 | **[BKL-002](#bkl-002--scène-2--découplage-idx--mac--esp32-tare-de-remplacement--miroir-mqtt)** | Scène 2 : Découplage `IDX <-> MAC <-> ESP32`, Tare de remplacement & Miroir d'état MQTT | Cycle de Vie Matériel | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
-| **[BKL-003](#bkl-003--enrôlement-sécurité-par-pin-binaire-32-bits--procédure-de-secours-bouton-10-s)** | Enrôlement sécurité par PIN binaire 32 bits & Procédure de secours physique (bouton ~10 s) | Sécurité & Exclusivité | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
+| **[BKL-003](#bkl-003--enrôlement-sécurité-par-pin-binaire-32-bits--procédure-de-secours-bouton-10-s)** | Enrôlement sécurité par PIN binaire 32 bits & Procédure de secours physique (bouton ~10 s) | Sécurité & Exclusivité | `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-06 |
 | **[BKL-004](#bkl-004--polling-dynamique-adaptatif-par-profil-de-charge--poll-léger-0x0400)** | Polling Dynamique Adaptatif par profil de charge & séparation Poll Léger / Poll Complet | Ordonnanceur BLE & Radio | `IDÉE / RÉFLEXION` | 2026-12-06 |
 | **[BKL-005](#bkl-005--services-métier-intelligents-dérivés-des-profils-énergétiques)** | Services métier intelligents (Fin de cycle LL/SL, Santé Congélateur, Charge VE, Mode Labo/Loupe, Délestage) | Services Domotiques | `IDÉE / RÉFLEXION` | 2026-12-06 |
 | **[BKL-006](#bkl-006--polissages-techniques-différés-sur-lexistant-couche-2)** | Polissages techniques différés identifiés sur `ManagedSEM6000 v0.2.0` | Qualité Code Embarqué | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
 | **[BKL-007](#bkl-007--supervision--pilotage-des-semcontroltower-dans-domoticz--failover-autonome-multi-tours)** | Supervision & Pilotage des `SEMControlTower` dans Domoticz + Réorganisation autonome Multi-Tours (Tour HS / Ajout à chaud) | Architecture Réseau & Haute Dispo | `IDÉE / RÉFLEXION` | 2026-12-07 |
 | **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
 | **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IDÉE / RÉFLEXION` | 2026-12-09 |
-| **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-15 |
+| **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `IMPLÉMENTÉE (Jalons 1–3 en Prod RPi4, v0.2.5)` | 2026-12-15 |
+| **[BKL-011](#bkl-011--import-rétroactif-des-historiques-excel-historiques-dans-domoticz-sqlite)** | Import rétroactif des historiques mensuels Excel dans la base SQLite de Domoticz | Historique & Métrologie | `IDÉE EN MATURATION` | 2026-12-16 |
+| **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `IDÉE / RÉFLEXION` | 2026-12-23 |
 
 ---
 
@@ -102,7 +104,7 @@ Dans la vie réelle d'une installation domotique sur plusieurs années, trois é
 
 ### BKL-003 — Enrôlement Sécurité par PIN Binaire 32 bits & Procédure de Secours Bouton ~10 s
 
-* **Statut :** `ANALYSÉE (ATTENTE ANCRAGE)`
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT` *(Livré le `2026-12-17` dans `ManagedSEM6000 v0.2.3`, `SEMControlTower v0.3.1`, `SEMTowerMqttNode v0.2.1` — PIN unique du parc dans `webapp/.env`, empreinte FNV-1a salée `#XXXX`, auto-provisionnement non-retained `cmd/pin` et remise automatique à `0000` sur exclusion volontaire `IGNORED`)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
   * **Validé expérimentalement le `2026-12-05` dans `exp_25_6`** sur *Vélo* (`HW 3.0 / FW 1.30`) avec correction du pilote en **`SEM6000Device v0.4.1`** (`RX[5] = 0x00` sur `HW 3.0` pour `0x1700`).
 
@@ -287,7 +289,7 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 
 ### BKL-010 — Console Web `SEMNetworkController` & Gouvernance MQTT à 4 Piliers
 
-* **Statut :** `PRÊTE À SPÉCIFIER / CODER` *(Jalon 1 en cours d'implémentation dans `webapp/`)*
+* **Statut :** `IMPLÉMENTÉE (Jalons 1–3 en Production sur Raspberry Pi 4, v0.2.5)` *(Reste du Jalon 4 : arbitrage `HOLD_DOMOTICZ`)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-15`) :**
   * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.1` | `SEMControlTower v0.2.0` | `SEMTowerMqttNode v0.1.1` (en fonctionnement continu stable depuis 5 jours sur `SEMTower ETAGE`).
   * Spécification complète consignée dans `docs/web_console_architecture.md`.
@@ -311,6 +313,26 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 * **Contexte utilisateur :** Avant la mise en place de la passerelle `GatewaySEM6000`, le suivi des 10 prises SEM6000 était effectué manuellement via l'application constructeur, avec un relevé mensuel consolidé dans un fichier Excel (1 entrée/mois/prise sur plusieurs années).
 * **Objectif :** Pouvoir réinjecter proprement ces consommations mensuelles historiques des dernières années dans la base SQLite de Domoticz (`Meter_Calendar` / tables long terme) afin de retrouver la continuité pluriannuelle dans les graphiques Domoticz sans raccorder artificiellement les anciens index manuels aux nouveaux compteurs perpétuels.
 * **Point de vigilance SQLite Domoticz :** Vérifier si les tables calendrier mensuelles/journalières de Domoticz (`Meter_Calendar`) stockent directement des **quantités consommées par jour/mois** (`Value` / `Counter`) ou un couple `(index début, index fin)` nécessitant le cas échéant un décalage d'index négatif en amont de la date d'enrôlement.
+
+---
+
+### BKL-012 — Résorption des Baisses d'Index face à `total_increasing` Domoticz (« Gel Monotone ») & Durcissements RPi 4
+
+* **Statut :** `IDÉE / RÉFLEXION`
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-23`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.4` | `SEMControlTower v0.3.2` | `SEMTowerMqttNode v0.2.5` | `Console Web v0.2.5` (en service `systemd` `sem6000-web` sur Raspberry Pi 4 avec authentification HTTP Basic et déploiement OTA HTTP à manifeste déterministe).
+  * Fait avéré sur `Domoticz v2026.3 (build 18349)` lors de l'incident *Théoule* (`Idx=89`) du `2026-12-23` : les capeurs `MQTT Auto-Discovery` déclarés en `"state_class": "total_increasing"` interprètent toute **diminution** d'index reçue à chaud sur MQTT comme une remise à zéro matérielle du compteur et **additionnent** la nouvelle valeur au précédent maximum (`Max_précédent + Nouvel_index`), provoquant un rebond catastrophique.
+
+#### Points à Arbitrer & Consolider
+1. **Politique sur une demande de baisse d'index dans `🎯 Maintenance Compteur` :**
+   * *Mécanisme A — « Gel monotone jusqu'à rattrapage » (à chaud, sans toucher à Domoticz) :* Si l'écart excédentaire $\Delta E = E_{\text{affiché}} - E_{\text{réel}}$ est modéré au regard de la consommation habituelle du poste, maintenir figé l'index publié vers Domoticz à $E_{\text{affiché}}$ tandis que l'index réel interne rattrape progressivement cette dette au fil des Wh réellement consommés. **Limite métier identifiée à cadrer :** où placer la frontière du « trop grand écart » (ex. sur une prise faiblement sollicitée où résorber `1,3 kWh` prendrait des mois et fausserait à `0 Wh` toutes les journées intermédiaires) ?
+   * *Mécanisme B — Garde-fou Console Web + Réparation SQLite Offline (`repair_theoule_domoticz.py`) :* Pour les écarts importants ou les corrections immédiates, bloquer toute baisse directe à chaud non confirmée et guider vers la séquence propre `stop domoticz` -> recalage -> nettoyage chirurgical SQLite -> `start domoticz`.
+2. **Arrêt rapide de `sem6000-web` malgré les connexions SSE ouvertes :**
+   * Ajouter `--timeout-graceful-shutdown 2` à `uvicorn` dans `webapp/deploy/install_rpi4.sh` afin qu'un `sudo systemctl restart sem6000-web` n'attende pas les `90 s` de `TimeoutStopSec` lorsqu'un navigateur maintient `/api/events` ouvert.
+3. **Sécurité Réseau Complémentaire sur Raspberry Pi 4 :**
+   * Terminaison **HTTPS** locale par reverse-proxy léger (`Caddy` ou `Nginx` avec certificat auto-signé / CA locale) devant `127.0.0.1:8090` pour chiffrer l'en-tête HTTP Basic sur le Wi-Fi local.
+   * Durcissement **Mosquitto** par authentification dédiée et **ACL** (`sem6000/towers/<uid>/...` en écriture restreinte aux Tours, `sem6000/decisions/...` et `cmd/...` réservés au contrôleur Web).
+
 
 
 

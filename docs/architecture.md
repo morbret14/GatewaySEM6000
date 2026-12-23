@@ -552,7 +552,7 @@ L'architecture est découpée en trois couches distinctes pour isoler le protoco
   * `dailyWh[29 - daysAgo]`
   * `monthlyWh[11 - monthsAgo]`
 
-### Couche 2 : `ManagedSEM6000` (`v0.2.0` — Architecture Simplifiée, Déterministe & Monotone Bi-Génération)
+### Couche 2 : `ManagedSEM6000` (`v0.2.4` — Architecture Simplifiée, Déterministe & Monotone Bi-Génération)
 
 Nous abandonnons les heuristiques complexes de détection de micro-coupures et l'usage de `0xFFF2` au profit d'une architecture déterministe alignée sur le fonctionnement réel de la SEM6000. `ManagedSEM6000` encapsule par **composition forte** une instance `SEM6000Device` et maintient en **NVS (`Preferences`)** le couple **`(m_perpetualIndexWh, m_lastCounterEpoch)`** de chaque prise :
 
@@ -605,11 +605,20 @@ Nous abandonnons les heuristiques complexes de détection de micro-coupures et l
 5. **Politique d'Usure Flash NVS :**
    * Persistance en NVS (`Preferences`) de `(perp_wh, last_epoch, last_0400, last_h23, h_snap)` déclenchée sur rotation horaire, rattrapage post-absence, $\Delta \ge 10\text{ Wh}$ ou toutes les 30 minutes.
 
-### Couche 3 : `SEMControlTower` (Tour de Contrôle Locale)
-Ordonnance le parc de prises (5 à 7+ prises par ESP32-S3) et assure la passerelle vers Domoticz :
-* **Séquencement Radio Strict & Priorité `ZONE_GRISE` :** Une seule connexion BLE à la fois ; les prises marquées en `ZONE_GRISE` sont débouclées en priorité dès la sortie de la fenêtre d'heure pile.
-* **Flotte de Passerelles Multi-Niveaux :** Attribution déclarative stricte (chaque prise a un unique ESP32 Maître).
-* **Synchronisation Réseau :** Temps NTP monotone et publication HTTP/JSON ou MQTT vers Domoticz.
+6. **Cycle de Vie PIN 32 bits, Hydratation Complète du Miroir Inter-Tours & Recalage d'Index (`v0.2.3` – `v0.2.4`) :**
+   * **Cascade d'authentification PIN 32 bits (`v0.2.3`) :** À chaque session GATT, `ManagedSEM6000` tente successivement `m_pin` (PIN 32 bits du parc), puis `m_prevPin` (lors d'une rotation de clé), puis `(uint32_t)0x00000000UL` (`0000` usine), et aligne automatiquement le PIN interne de la prise via `changePin32()`. Lors d'une exclusion volontaire (`IGNORED`), la Tour exécute une passe dédiée (`release_pin_macs`) qui remet le PIN de la prise à `0000` avant retrait du pool, la rendant immédiatement utilisable avec l'application constructeur.
+   * **Hydratation atomique du miroir énergétique (`ManagedEnergyMirrorState`, `v0.2.4`) :**
+     * *Piège éliminé (bug « aller-retour inter-tours » constaté sur `HW 2.0` le `2026-12-23`) :* Lorsqu'une prise revenait sur une Tour `A` qui l'avait déjà gérée plusieurs jours plus tôt, la NVS locale de `A` conservait un ancien `last_ep` et un ancien `h_snap`. N'hydrater que `perpetual_wh` déclenchait à tort le `RÉGIME B2` sur `HW 2.0` et recomptait en double les journées déjà accumulées par la Tour `B` !
+     * *Règle scellée :* Dès réception de `sem6000/plugs/<uid>/energy_mirror` avec `mirror.lastCounterEpoch > m_lastCounterEpoch` (ou NVS locale vierge), `applyEnergyMirrorState()` écrase atomiquement `(m_perpetualIndexWh, m_lastTotalKwh0400, m_lastH23, m_lastCounterEpoch)` en RAM **et** en NVS, et purge `h_snap` périmé (`m_hasHourlySnapshot = false`).
+   * **Garde-fou d'époque NTP (`v0.2.4`) :** `pollCycle()` refuse toute exécution tant que l'horloge système ESP32 n'est pas synchronisée (`tm_year + 1900 >= 2025`), empêchant toute corruption de `m_lastCounterEpoch` au démarrage.
+   * **Recalage administratif & comportement `total_increasing` de Domoticz (`v0.2.4`) :** `forceSetPerpetualIndexWh(newWh)` recale immédiatement `m_perpetualIndexWh` tout en ancrant `m_lastTotalKwh0400`, `m_lastH23` et `m_lastCounterEpoch` sur l'état courant. **Attention côté Domoticz (`v2026.3`, `state_class: total_increasing`) :** toute *hausse* d'index à chaud passe normalement, mais toute *baisse* envoyée pendant que Domoticz tourne est interprétée comme une remise à zéro du compteur physique et additionnée à l'ancien maximum (`Max_précédent + Nouvel_index`). Une correction à la baisse sans perte d'historique s'effectue donc Domoticz arrêté, suivie du script chirurgical `webapp/deploy/repair_theoule_domoticz.py`.
+
+### Couche 3 : `SEMControlTower` (`v0.3.2`) & `SEMTowerMqttNode` (`v0.2.5`)
+Ordonnance dynamiquement le parc de prises par ESP32-S3, publie l'écoute BLE passive vers la Console Web `SEMNetworkController` et alimente Domoticz via MQTT :
+* **Séquencement Radio Strict, Scan Passif Continu (`0 % TX`) & Priorité `ZONE_GRISE` :** Une seule connexion GATT BLE à la fois ; entre les sessions GATT, le scanner passif écoute les trames d'annonces SEM6000 et alimente `sem6000/towers/<uid>/passive_scan`. En mode `Sommeil (Réserve auto-réveillable)`, la radio BLE est intégralement coupée (`0 %` scan, `0` session GATT, autorisé uniquement si `Pool == 0`).
+* **Pool Dynamique Piloté par `MQTT Retained` :** Chaque Tour exécute les affectations de `sem6000/towers/<uid>/assigned_pool`, acquitte dans `active_pool`, applique les consignes matérielles (`LED`, $P_{\max}$, tarif, purge systématique des schedulers/timers/random internes) et publie `sem6000/plugs/<uid>/energy_mirror` après chaque cycle.
+* **Double Profil Wi-Fi Pilotable & Empreinte PIN Salée :** Bascule à distance entre Wi-Fi primaire et secondaire (`wifi_preferred`) avec repli automatique de sécurité à 10 s ; vérification de cohérence inter-tours du PIN 32 bits via une empreinte FNV-1a salée non réversible (`PIN32-#XXXX`).
+* **Mise à Jour Firmware OTA HTTP Sans `Arduino String` (`v0.2.3` – `v0.2.4`) :** Téléchargement HTTP streaming (`<esp_http_client.h>` + `<Update.h>`), suspension temporaire du scan BLE, contrôle de l'octet magique `0xE9` et du `MD5`, anti-rollback au premier `MQTT_EVENT_CONNECTED`, et manifeste déterministe scellé en `.rodata` (`@@SEM6000_FW_MANIFEST|fw=...|tower=...|managed=...|device=...|END@@`) garantissant la cohérence de version entre binaire stagé et Tours en ligne.
 
 ---
 

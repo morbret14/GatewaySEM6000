@@ -11,9 +11,9 @@
  *          - Scan Passif BLE continu (0 % TX) remontant dans Domoticz les prises SEM6000 détectées à portée.
  *
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
- * @requires SEMControlTower >= v0.3.0 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300)
- * @requires SEMTowerMqttNode >= v0.2.0 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000200)
+ * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
+ * @requires SEMControlTower >= v0.3.2 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302)
+ * @requires SEMTowerMqttNode >= v0.2.5 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000205)
  */
 
 #include <Arduino.h>
@@ -28,12 +28,16 @@
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
               "exp_27_first_tower_domoticz.cpp requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000202,
-              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.2");
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300,
-              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.0");
-static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000200,
-              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.0");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000204,
+              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.4");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302,
+              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.2");
+static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000205,
+              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.5");
+
+#ifndef SEM_PARK_PIN_HEX
+#define SEM_PARK_PIN_HEX 0x00000000UL
+#endif
 
 #ifndef WIFI_SSID_2
 #define WIFI_SSID_2     ""
@@ -194,7 +198,8 @@ void setup() {
     delay(400);
 
     Serial.println("\n##############################################################################################################");
-    Serial.println(" 🗼 DÉMARRAGE AUTONOME — TOUR DE CONTRÔLE SEMControlTower v0.3.0 / SEMTowerMqttNode v0.2.0 (POOL DYNAMIQUE)");
+    Serial.println(" 🗼 DÉMARRAGE AUTONOME — TOUR DE CONTRÔLE SEMControlTower v" SEM_CONTROL_TOWER_VERSION_STR
+                   " / SEMTowerMqttNode v" SEM_TOWER_MQTT_NODE_VERSION_STR " (POOL DYNAMIQUE)");
     Serial.println("##############################################################################################################");
 
     SEMTowerBootstrapSeed seed = {};
@@ -206,6 +211,7 @@ void setup() {
     seed.mqttPassword       = MQTT_PASSWORD;
     seed.fallbackBrokerHost = "";
     seed.fallbackBrokerPort = 1883;
+    seed.initialParkPin32   = (uint32_t)SEM_PARK_PIN_HEX;
 
     // 1. Pré-chargement NVS (restaure op_mode = Sommeil/Réserve AVANT l'init BLE pour rester à 0 % scan au boot)
     g_mqttNode.preloadNvsConfig(seed);
@@ -305,14 +311,15 @@ void loop() {
                               (double)r.perpetualIndexWh / 1000.0,
                               (unsigned)r.voltageVolts,
                               (unsigned)r.frequencyHz);
-                if (r.sanitize.executedThisCycle) {
-                    Serial.printf("       🧹 [HYGIÈNE & CONFIG] LED=%s | Pmax=%uW | HC=%s | Tarif=%uc | SchedPurgés=%u (Clean=%s) | Random=%s | Timer=%s\n",
+                if (r.sanitize.executedThisCycle || r.sanitize.pinChangedThisCycle) {
+                    Serial.printf("       🧹 [HYGIÈNE & PIN] PIN32=%s%s | LED=%s | Pmax=%uW | HC=%s | Tarif=%uc | SchedPurgés=%u | Random=%s | Timer=%s\n",
+                                  r.sanitize.pinLocked32 ? "🔒 VERROUILLÉ" : "🔓 0000",
+                                  r.sanitize.pinChangedThisCycle ? " (MIGRÉ CE CYCLE !)" : "",
                                   r.sanitize.reportedLedEnabled ? "ON" : "OFF",
                                   (unsigned)r.sanitize.reportedMaxPowerW,
                                   r.sanitize.reportedReducedMode ? "ON" : "OFF",
                                   (unsigned)r.sanitize.reportedStdPriceCents,
                                   (unsigned)r.sanitize.schedulersPurged,
-                                  r.sanitize.schedulersClean ? "OUI" : "NON",
                                   r.sanitize.randomClean ? "OFF" : "?",
                                   r.sanitize.timerClean ? "OFF" : "?");
                 }

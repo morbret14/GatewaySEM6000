@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
+import re
+import secrets
 import socket
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -83,6 +87,37 @@ def normalize_mac(mac: str) -> str:
     return mac.lower().strip()
 
 
+def parse_pin_hex32(pin_hex: str) -> int:
+    s = str(pin_hex or "").strip()
+    if s.lower().startswith("0x"):
+        s = s[2:]
+    if len(s) != 8 or any(c not in "0123456789abcdefABCDEF" for c in s):
+        raise ValueError("Le code PIN 32 bits doit comporter exactement 8 caractères hexadécimaux (0..F), ex: A7F39C12.")
+    return int(s, 16) & 0xFFFFFFFF
+
+
+def compute_pin_fingerprint_tag(pin: int) -> str:
+    """Empreinte FNV-1a salée non réversible, strictement identique à SEMTowerMqttNode::computePinFingerprintTag()."""
+    pin32 = int(pin) & 0xFFFFFFFF
+    if pin32 == 0:
+        return "0000_USINE"
+    h = 2166136261
+    salt = (0x5E, 0x46, 0x32, 0xB9)
+    for _ in range(2):
+        for b in (3, 2, 1, 0):
+            byte_val = ((pin32 >> (b * 8)) & 0xFF) ^ salt[b]
+            h = ((h ^ byte_val) * 16777619) & 0xFFFFFFFF
+    tag16 = ((h >> 16) ^ h) & 0xFFFF
+    return f"PIN32-#{tag16:04X}"
+
+
+def pin_has_non_bcd_hex_digit(pin_hex: str) -> bool:
+    s = str(pin_hex or "").strip().upper()
+    if s.startswith("0X"):
+        s = s[2:]
+    return any(c in "ABCDEF" for c in s)
+
+
 class SEMNetworkController:
     def __init__(
         self,
@@ -93,12 +128,38 @@ class SEMNetworkController:
         mqtt_password: str,
         db_path: Path,
         known_macs_file: Optional[Path] = None,
+        env_file: Optional[Path] = None,
+        initial_park_pin_hex: str = "",
+        ota_staging_dir: Optional[Path] = None,
+        pio_default_bin_path: Optional[Path] = None,
+        http_port: int = 8090,
     ) -> None:
         self.broker_hosts = [h.strip() for h in broker_hosts if h.strip()] or ["127.0.0.1"]
         self.broker_port = broker_port
         self.mqtt_user = mqtt_user
         self.mqtt_password = mqtt_password
         self.known_macs_file = known_macs_file
+        self.env_file = env_file
+        self.ota_staging_dir = ota_staging_dir
+        self.pio_default_bin_path = pio_default_bin_path
+        self.http_port = int(http_port or 8090)
+        self._ota_tokens: Dict[str, float] = {}
+
+        # Secret PIN 32 bits du parc (chargé depuis webapp/.env, jamais exposé sur MQTT Retained ni dans l'API)
+        self._park_pin_hex: str = "00000000"
+        self._park_pin_int: int = 0
+        if initial_park_pin_hex.strip():
+            try:
+                val = parse_pin_hex32(initial_park_pin_hex)
+                self._park_pin_int = val
+                self._park_pin_hex = f"{val:08X}"
+            except ValueError:
+                pass
+        if self.env_file and self.env_file.exists():
+            try:
+                os.chmod(self.env_file, 0o600)
+            except OSError:
+                pass
 
         self.store = LocalHistoryStore(db_path)
         self._lock = threading.RLock()
@@ -115,9 +176,12 @@ class SEMNetworkController:
         self.plug_hw_desired: Dict[str, Dict[str, Any]] = {}  # plug_uid -> hardware_config
         self.plug_hw_reported: Dict[str, Dict[str, Any]] = {}  # plug_uid -> hardware_config/current
         self.plug_live_telemetry: Dict[str, Dict[str, Any]] = {}  # plug_uid -> state/telemetry + rx_ts
+        self.plug_energy_mirror: Dict[str, Dict[str, Any]] = {}  # plug_uid -> energy_mirror JSON
         self.plug_availability: Dict[str, str] = {}  # plug_uid -> "online" | "offline"
         self.plug_observed_relay: Dict[str, str] = {}  # plug_uid -> "ON" | "OFF"
         self.plug_sanitized_once: Set[str] = set()
+        self._pending_pin_release_by_tower: Dict[str, Set[str]] = {}
+        self._last_pin_autopush_by_tower: Dict[str, float] = {}
         self._last_mains_voltage_pub_ts: float = 0.0
         self._mains_voltage_v: Optional[float] = None
         self.decisions: Dict[str, Dict[str, Any]] = {}  # plug_uid -> decision JSON
@@ -209,6 +273,7 @@ class SEMNetworkController:
                 [
                     ("sem6000/towers/+/status", 1),
                     ("sem6000/towers/+/config/current", 1),
+                    ("sem6000/towers/+/ota/status", 1),
                     ("sem6000/towers/+/telemetry", 0),
                     ("sem6000/towers/+/passive_scan", 0),
                     ("sem6000/towers/+/assigned_pool", 1),
@@ -217,6 +282,7 @@ class SEMNetworkController:
                     ("sem6000/plugs/+/hardware_config", 1),
                     ("sem6000/plugs/+/hardware_config/current", 1),
                     ("sem6000/plugs/+/availability", 1),
+                    ("sem6000/plugs/+/energy_mirror", 1),
                     ("sem6000/plugs/+/state/relay", 1),
                     ("sem6000/plugs/+/state/telemetry", 1),
                     ("sem6000/policies/global", 1),
@@ -317,6 +383,8 @@ class SEMNetworkController:
                 "last_seen_ts": 0.0,
                 "observed_mode": "",
                 "observed_ble_active": None,
+                "observed_wifi_ssid": "",
+                "ota_status": {},
             }
             self.towers[tower_uid] = t
         return t
@@ -418,19 +486,139 @@ class SEMNetworkController:
 
         elif sub == "config/current" and raw:
             data = json.loads(raw)
+            should_autopush_pin = False
+            pin_hex_to_push = ""
+            expected_tag = ""
+            fname_for_log = tower_uid
+            wifi_switch_ev = None
+            ota_done_ev = None
             with self._lock:
                 t = self._ensure_tower_slot(tower_uid)
                 t["config_current"] = data
                 if data.get("friendly_name"):
                     t["friendly_name"] = str(data["friendly_name"])
+                fname_for_log = t.get("friendly_name", tower_uid)
                 t["last_seen_ts"] = now
+                if not is_retained and t.get("ota_status", {}).get("state") == "rebooting":
+                    fw_v = str(data.get("fw_version") or "?")
+                    part_lbl = str(data.get("ota_partition") or "?")
+                    done_msg = f"Mise à jour réussie : v{fw_v} ({part_lbl})"
+                    t["ota_status"] = {
+                        "tower_uid": tower_uid,
+                        "state": "done",
+                        "progress_pct": 100,
+                        "fw_version": fw_v,
+                        "message": done_msg,
+                        "_rx_ts": now,
+                    }
+                    ota_done_ev = (
+                        f"Tour {fname_for_log} ({tower_uid}) redémarrée après OTA : firmware v{fw_v} sur partition {part_lbl}.",
+                        {"tower_uid": tower_uid, "fw_version": fw_v, "ota_partition": part_lbl},
+                    )
+                new_wifi = str(data.get("active_wifi_ssid") or "")
+                prev_wifi = str(t.get("observed_wifi_ssid") or "")
+                if new_wifi:
+                    if not prev_wifi:
+                        t["observed_wifi_ssid"] = new_wifi
+                    elif prev_wifi != new_wifi:
+                        t["observed_wifi_ssid"] = new_wifi
+                        if not is_retained:
+                            slot_lbl = "Secondaire" if data.get("active_wifi_slot") == "secondary" else "Primaire"
+                            wifi_switch_ev = (
+                                f"Tour {fname_for_log} ({tower_uid}) connectée au Wi-Fi '{new_wifi}' "
+                                f"(profil {slot_lbl}, IP {data.get('ip', '—')}).",
+                                {
+                                    "tower_uid": tower_uid,
+                                    "previous_wifi_ssid": prev_wifi,
+                                    "active_wifi_ssid": new_wifi,
+                                    "active_wifi_slot": data.get("active_wifi_slot", "primary"),
+                                    "ip": data.get("ip", ""),
+                                },
+                            )
+                reported_tag = str(data.get("park_pin_tag") or "")
+                expected_tag = compute_pin_fingerprint_tag(self._park_pin_int)
+                if (
+                    self._park_pin_int != 0
+                    and t.get("status") == "online"
+                    and reported_tag
+                    and reported_tag != expected_tag
+                    and (now - self._last_pin_autopush_by_tower.get(tower_uid, 0.0)) >= 15.0
+                ):
+                    self._last_pin_autopush_by_tower[tower_uid] = now
+                    should_autopush_pin = True
+                    pin_hex_to_push = self._park_pin_hex
             self._record_observed_tower_mode_if_changed(
                 tower_uid,
                 data.get("operating_mode"),
                 data.get("ble_scan_active"),
                 is_retained=is_retained,
             )
+            if wifi_switch_ev:
+                ev_w = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="TOWER_WIFI_OBSERVED",
+                    actor=tower_uid,
+                    target_uid=tower_uid,
+                    summary_fr=wifi_switch_ev[0],
+                    details=wifi_switch_ev[1],
+                )
+                self._publish_json("sem6000/events/governance", ev_w, retain=False)
+            if ota_done_ev:
+                ev_o = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="TOWER_OTA_COMPLETED",
+                    actor=tower_uid,
+                    target_uid=tower_uid,
+                    summary_fr=ota_done_ev[0],
+                    details=ota_done_ev[1],
+                )
+                self._publish_json("sem6000/events/governance", ev_o, retain=False)
+            if should_autopush_pin and pin_hex_to_push:
+                self._publish_json(
+                    f"sem6000/towers/{tower_uid}/cmd/pin",
+                    {"new_pin_hex": pin_hex_to_push},
+                    retain=False,
+                    qos=1,
+                )
+                ev = self.store.add_audit_event(
+                    pillar="POLICY",
+                    category="TOWER_PIN_AUTOPROVISIONED",
+                    actor="controller",
+                    target_uid=tower_uid,
+                    summary_fr=(
+                        f"Auto-provisionnement NVS du PIN 32 bits ({expected_tag}) envoyé à la Tour "
+                        f"'{fname_for_log}' ({tower_uid}) en non-retained."
+                    ),
+                    details={"tower_uid": tower_uid, "target_pin_tag": expected_tag},
+                )
+                self._publish_json("sem6000/events/governance", ev, retain=False)
             self._notify_sse("tower_config")
+
+        elif sub == "ota/status" and raw:
+            data = json.loads(raw)
+            data["_rx_ts"] = now
+            state = str(data.get("state") or "")
+            audit_ota = None
+            with self._lock:
+                t = self._ensure_tower_slot(tower_uid)
+                t["ota_status"] = data
+                fname = t.get("friendly_name", tower_uid)
+                if not is_retained and state in ("rebooting", "error"):
+                    audit_ota = (
+                        f"OTA Tour {fname} ({tower_uid}) [{state}] : {data.get('message', '')}",
+                        data,
+                    )
+            if audit_ota:
+                ev_ota = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="TOWER_OTA_STATUS",
+                    actor=tower_uid,
+                    target_uid=tower_uid,
+                    summary_fr=audit_ota[0],
+                    details=audit_ota[1],
+                )
+                self._publish_json("sem6000/events/governance", ev_ota, retain=False)
+            self._notify_sse("tower_ota")
 
         elif sub == "telemetry" and raw:
             data = json.loads(raw)
@@ -591,38 +779,84 @@ class SEMNetworkController:
 
         elif sub == "hardware_config/current":
             log_ev = None
+            pin_ev = None
             with self._lock:
                 if not raw:
                     self.plug_hw_reported.pop(plug_uid, None)
                 else:
                     rep = json.loads(raw)
                     self.plug_hw_reported[plug_uid] = rep
+                    fname = self.plug_registry.get(plug_uid, {}).get("friendly_name", plug_uid)
+                    t_uid = str(rep.get("tower_uid", "tower"))
+                    t_name = self.towers.get(t_uid, {}).get("friendly_name", t_uid)
+
+                    if not is_retained and rep.get("pin_release_attempted"):
+                        ok_rel = bool(rep.get("pin_released_to_default"))
+                        pin_ev = (
+                            "PLUG_PIN_RELEASED",
+                            t_uid,
+                            (
+                                f"Prise '{fname}' ({plug_uid}) exclue volontairement : code PIN remis à 0000 par {t_name} "
+                                f"(🔓 déverrouillée pour l'application mobile constructeur)."
+                                if ok_rel
+                                else f"Prise '{fname}' ({plug_uid}) exclue de {t_name}, mais non joignable en BLE pour remettre le PIN à 0000 "
+                                     f"(maintenir le bouton physique 10 s si besoin)."
+                            ),
+                            rep,
+                        )
+                    elif not is_retained and rep.get("pin_changed_this_cycle"):
+                        locked = bool(rep.get("pin_locked_32"))
+                        pin_ev = (
+                            "PLUG_PIN_LOCKED" if locked else "PLUG_PIN_RESET",
+                            t_uid,
+                            (
+                                f"Prise '{fname}' ({plug_uid}) verrouillée par {t_name} avec le code PIN 32 bits du parc "
+                                f"({compute_pin_fingerprint_tag(self._park_pin_int)})."
+                                if locked
+                                else f"Prise '{fname}' ({plug_uid}) ramenée au code PIN d'usine 0000 par {t_name}."
+                            ),
+                            rep,
+                        )
+
                     first_seen = plug_uid not in self.plug_sanitized_once
-                    self.plug_sanitized_once.add(plug_uid)
+                    if not rep.get("pin_release_attempted"):
+                        self.plug_sanitized_once.add(plug_uid)
                     san_action = bool(
                         rep.get("settings_modified")
                         or int(rep.get("schedulers_purged", 0)) > 0
                         or rep.get("random_was_disabled")
                         or rep.get("timer_was_stopped")
                     )
-                    if not is_retained and (san_action or (first_seen and rep.get("sanitized_this_cycle"))):
-                        fname = self.plug_registry.get(plug_uid, {}).get("friendly_name", plug_uid)
-                        t_uid = str(rep.get("tower_uid", "tower"))
-                        t_name = self.towers.get(t_uid, {}).get("friendly_name", t_uid)
+                    if (
+                        not is_retained
+                        and not rep.get("pin_release_attempted")
+                        and (san_action or (first_seen and rep.get("sanitized_this_cycle")))
+                    ):
                         led_s = "ON" if rep.get("led_ring_enabled") else "OFF"
                         hc_s = "ON" if rep.get("reduced_period_enabled") else "OFF"
                         pmax = rep.get("overload_pmax_w", 3680)
                         price = float(rep.get("standard_eur_per_kwh", 0.10))
                         purged = int(rep.get("schedulers_purged", 0))
+                        pin_s = "🔒 PIN32" if rep.get("pin_locked_32") else "🔓 0000"
                         rnd_txt = "coupé->OFF" if rep.get("random_was_disabled") else ("OFF" if rep.get("random_clean") else "?")
                         tmr_txt = "stoppé->OFF" if rep.get("timer_was_stopped") else ("OFF" if rep.get("timer_clean") else "?")
                         log_ev = (
                             t_uid,
-                            f"Prise '{fname}' ({plug_uid}) contrôlée par {t_name} : "
+                            f"Prise '{fname}' ({plug_uid}) contrôlée par {t_name} [{pin_s}] : "
                             f"LED={led_s}, Pmax={pmax}W, HC={hc_s}, tarif={price:.2f} €/kWh | "
                             f"Hygiène : Schedulers=0 (purgés={purged}), Random={rnd_txt}, Timer={tmr_txt}.",
                             rep,
                         )
+            if pin_ev:
+                ev_p = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category=pin_ev[0],
+                    actor=pin_ev[1],
+                    target_uid=plug_uid,
+                    summary_fr=pin_ev[2],
+                    details=pin_ev[3],
+                )
+                self._publish_json("sem6000/events/governance", ev_p, retain=False)
             if log_ev:
                 ev = self.store.add_audit_event(
                     pillar="OBSERVED",
@@ -639,6 +873,13 @@ class SEMNetworkController:
             with self._lock:
                 self.plug_availability[plug_uid] = raw.lower() if raw else "offline"
             self._notify_sse("plug_availability")
+
+        elif sub == "energy_mirror":
+            with self._lock:
+                if not raw:
+                    self.plug_energy_mirror.pop(plug_uid, None)
+                else:
+                    self.plug_energy_mirror[plug_uid] = json.loads(raw)
 
         elif sub == "state/relay" and raw:
             val = raw.upper()
@@ -714,6 +955,9 @@ class SEMNetworkController:
             live_tel_copy = copy.deepcopy(self.plug_live_telemetry)
             avail_copy = copy.deepcopy(self.plug_availability)
             mains_v = self._mains_voltage_v
+            pin_configured = self._park_pin_int != 0
+            pin_tag = compute_pin_fingerprint_tag(self._park_pin_int)
+            pin_exclusive = pin_configured and pin_has_non_bcd_hex_digit(self._park_pin_hex)
             dec_copy = copy.deepcopy(self.decisions)
             rec_copy = copy.deepcopy(self.recommendations)
 
@@ -851,21 +1095,19 @@ class SEMNetworkController:
                 }
             )
 
-        # Tri métier lisible : MANAGED d'abord, puis DISCOVERED (par meilleur score décroissant), puis IGNORED
+        # Tri métier 100 % stable (insensible aux fluctuations RSSI dBm) :
+        # MANAGED d'abord (groupées par nom de Tour porteuse puis nom de prise), puis DISCOVERED, puis IGNORED
         state_rank = {"MANAGED": 0, "DISCOVERED": 1, "IGNORED": 2}
+        tower_name_map = {
+            t["tower_uid"]: str(t.get("friendly_name") or t["tower_uid"]).lower()
+            for t in towers_list
+        }
         plugs_out.sort(
             key=lambda p: (
                 state_rank.get(p["admin_state"], 1),
-                -int(p["best_score"]),
-                -max(
-                    [
-                        float(c["avg_rssi"])
-                        for c in p["per_tower"].values()
-                        if c.get("avg_rssi") is not None
-                    ]
-                    or [-120.0]
-                ),
-                p["friendly_name"],
+                tower_name_map.get(p["assigned_tower_uid"], ""),
+                p["friendly_name"].lower(),
+                p["mac"],
             )
         )
 
@@ -875,6 +1117,7 @@ class SEMNetworkController:
             reverse=True,
         )
 
+        ota_info = self.get_ota_catalog_info()
         return {
             "generated_at": now_iso_local(),
             "mqtt": {
@@ -888,6 +1131,13 @@ class SEMNetworkController:
             "policy": policy,
             "recommendations": open_recs,
             "mains_voltage_v": mains_v,
+            "ota": ota_info,
+            "security": {
+                "park_pin_configured": pin_configured,
+                "park_pin_tag": pin_tag,
+                "locks_mobile_app": pin_exclusive,
+                "env_file_present": bool(self.env_file and self.env_file.exists()),
+            },
         }
 
     # ------------------------------------------------------------------
@@ -1319,32 +1569,66 @@ class SEMNetworkController:
         return {"status": "DRAINED_AND_SLEEPING", "transfers": transfers}
 
     def update_tower_wifi(self, tower_uid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        cmd: Dict[str, str] = {}
+        cmd: Dict[str, Any] = {}
         audit_safe: Dict[str, Any] = {}
+        with self._lock:
+            t_cfg = self.towers.get(tower_uid, {}).get("config_current", {})
+            t_fname = self.towers.get(tower_uid, {}).get("friendly_name", tower_uid)
+            has_sec_in_cfg = bool(t_cfg.get("wifi_secondary_configured") or t_cfg.get("wifi_secondary_ssid"))
+
         if "wifi1_ssid" in payload and str(payload["wifi1_ssid"]).strip():
             cmd["wifi1_ssid"] = str(payload["wifi1_ssid"]).strip()[:32]
             audit_safe["wifi1_ssid"] = cmd["wifi1_ssid"]
             if "wifi1_pass" in payload and str(payload["wifi1_pass"]):
                 cmd["wifi1_pass"] = str(payload["wifi1_pass"])[:64]
                 audit_safe["wifi1_pass_updated"] = True
-        if "wifi2_ssid" in payload:
-            cmd["wifi2_ssid"] = str(payload["wifi2_ssid"]).strip()[:32]
-            audit_safe["wifi2_ssid"] = cmd["wifi2_ssid"] or "(désactivé)"
+        if payload.get("wifi2_clear"):
+            cmd["wifi2_ssid"] = ""
+            cmd["wifi2_pass"] = ""
+            audit_safe["wifi2_ssid"] = "(effacé)"
+            has_sec_in_cfg = False
+        elif "wifi2_ssid" in payload:
+            s2 = str(payload["wifi2_ssid"]).strip()[:32]
+            cmd["wifi2_ssid"] = s2
+            audit_safe["wifi2_ssid"] = s2 or "(désactivé)"
+            has_sec_in_cfg = bool(s2)
             if "wifi2_pass" in payload:
                 cmd["wifi2_pass"] = str(payload["wifi2_pass"])[:64]
                 audit_safe["wifi2_pass_updated"] = bool(cmd["wifi2_pass"])
 
+        pref_val = str(payload.get("wifi_prefer", "") or "").strip().lower()
+        if pref_val:
+            if pref_val not in ("primary", "secondary"):
+                raise ValueError("Préférence Wi-Fi invalide (valeurs acceptées : primary, secondary).")
+            if pref_val == "secondary" and not has_sec_in_cfg:
+                raise ValueError("Aucun profil Wi-Fi secondaire n'est configuré sur cette Tour.")
+            cmd["wifi_prefer"] = pref_val
+            audit_safe["wifi_prefer"] = pref_val
+
+        if payload.get("reconnect_now"):
+            cmd["reconnect_now"] = True
+            audit_safe["reconnect_now"] = True
+
         if not cmd:
-            raise ValueError("Aucun profil Wi-Fi fourni.")
+            raise ValueError("Aucun profil ou paramètre Wi-Fi valide fourni.")
 
         # SÉCURITÉ : strictement retain=False pour ne laisser aucun mot de passe sur Mosquitto !
         self._publish_json(f"sem6000/towers/{tower_uid}/cmd/wifi", cmd, retain=False)
+        if pref_val and not ("wifi1_ssid" in cmd or "wifi2_ssid" in cmd):
+            slot_fr = "Secondaire" if pref_val == "secondary" else "Primaire"
+            summary_fr = (
+                f"Bascule Wi-Fi demandée vers le profil {slot_fr} sur {t_fname} ({tower_uid})"
+                + (" avec reconnexion immédiate." if cmd.get("reconnect_now") else ".")
+            )
+        else:
+            summary_fr = f"Profils Wi-Fi NVS mis à jour pour {t_fname} ({tower_uid}) (sans exposition de secret)."
+
         ev = self.store.add_audit_event(
             pillar="DECISION",
             category="TOWER_WIFI_UPDATED",
             actor="admin",
             target_uid=tower_uid,
-            summary_fr=f"Profils Wi-Fi NVS mis à jour pour {tower_uid} (sans exposition de secret).",
+            summary_fr=summary_fr,
             details=audit_safe,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
@@ -1499,6 +1783,14 @@ class SEMNetworkController:
         with self._lock:
             self.plug_registry[plug_uid] = reg
             self.decisions[plug_uid] = dec_obj
+            # Si la prise quitte le périmètre géré (désaffectation / exclusion volontaire), demander à son ancienne Tour
+            # de remettre son code PIN à 0000 avant de libérer le slot. En cas de transfert inter-tours, si elle est
+            # réaffectée immédiatement, s'assurer qu'elle n'est pas marquée à réinitialiser.
+            if prev_tower and not assigned_tower_uid and mac:
+                self._pending_pin_release_by_tower.setdefault(prev_tower, set()).add(mac)
+            elif assigned_tower_uid and mac:
+                for rel_set in self._pending_pin_release_by_tower.values():
+                    rel_set.discard(mac)
             if plug_uid not in self.plug_hw_desired:
                 hw_def = default_plug_hardware_config()
                 self.plug_hw_desired[plug_uid] = hw_def
@@ -1551,6 +1843,81 @@ class SEMNetworkController:
         self._publish_json("sem6000/events/governance", ev, retain=False)
         return {"plug_uid": plug_uid, "command": cmd}
 
+    def set_plug_index_wh(
+        self,
+        plug_uid: str,
+        new_index_wh: int,
+        *,
+        reason_fr: str = "",
+        actor: str = "admin",
+    ) -> Dict[str, Any]:
+        val_wh = int(new_index_wh)
+        if val_wh < 0 or val_wh > 999_999_999:
+            raise ValueError("L'index énergétique doit être compris entre 0 Wh et 999 999 999 Wh.")
+
+        with self._lock:
+            reg = self.plug_registry.get(plug_uid, {})
+            meta = self.plug_meta_seen.get(plug_uid, {})
+            dec = self.decisions.get(plug_uid, {})
+            tel = copy.deepcopy(self.plug_live_telemetry.get(plug_uid, {}))
+            mir = copy.deepcopy(self.plug_energy_mirror.get(plug_uid, {}))
+            assigned_t = str(dec.get("assigned_tower_uid") or "") if dec.get("admin_state") == "MANAGED" else ""
+            carrier_online = bool(assigned_t and self.towers.get(assigned_t, {}).get("status") == "online")
+
+        fname = str(reg.get("friendly_name") or plug_uid)
+        mac = normalize_mac(str(reg.get("mac") or meta.get("mac") or dec.get("mac") or plug_uid.replace("sem_plug_", "")))
+        prev_wh = tel.get("energy_wh", mir.get("perpetual_wh"))
+
+        # 1. Envoi non-retained à toutes les Tours en ligne : la Tour porteuse met à jour RAM+NVS+Domoticz+energy_mirror,
+        #    et toutes les autres Tours abaissent leur éventuel ancien plafond NVS local pour cette MAC !
+        self._publish_json(
+            f"sem6000/plugs/{plug_uid}/cmd/set_index_wh",
+            {"perpetual_wh": val_wh},
+            retain=False,
+            qos=1,
+        )
+
+        # 2. Si aucune Tour porteuse n'est actuellement en ligne pour cette prise, mettre à jour directement le miroir Retained
+        if not carrier_online:
+            now_ep = int(time.time())
+            new_mir = {
+                "plug_uid": plug_uid,
+                "mac": mac,
+                "perpetual_wh": val_wh,
+                "last_0400_wh": int(mir.get("last_0400_wh", 0)),
+                "last_h23_wh": int(mir.get("last_h23_wh", 0)),
+                "last_epoch": now_ep,
+                "updated_by_tower": "controller_recalibration",
+            }
+            with self._lock:
+                self.plug_energy_mirror[plug_uid] = new_mir
+                if plug_uid in self.plug_live_telemetry:
+                    self.plug_live_telemetry[plug_uid]["energy_wh"] = val_wh
+                    self.plug_live_telemetry[plug_uid]["energy_kwh"] = round(val_wh / 1000.0, 3)
+            self._publish_json(f"sem6000/plugs/{plug_uid}/energy_mirror", new_mir, retain=True, qos=1)
+            if tel:
+                tel_clean = {k: v for k, v in tel.items() if not str(k).startswith("_")}
+                tel_clean["energy_wh"] = val_wh
+                tel_clean["energy_kwh"] = round(val_wh / 1000.0, 3)
+                self._publish_json(f"sem6000/plugs/{plug_uid}/state/telemetry", tel_clean, retain=True, qos=1)
+
+        prev_txt = f"{int(prev_wh)} Wh ({int(prev_wh) / 1000.0:.3f} kWh)" if prev_wh is not None else "inconnu"
+        note_txt = f" — Motif : {reason_fr.strip()}" if reason_fr.strip() else ""
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="PLUG_INDEX_RECALIBRATED",
+            actor=actor,
+            target_uid=plug_uid,
+            summary_fr=(
+                f"Index perpétuel de '{fname}' ({mac}) recalé : {prev_txt} -> "
+                f"{val_wh} Wh ({val_wh / 1000.0:.3f} kWh) sur l'ensemble des Tours{note_txt}."
+            ),
+            details={"plug_uid": plug_uid, "mac": mac, "previous_wh": prev_wh, "new_wh": val_wh, "reason_fr": reason_fr},
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("plug_telemetry")
+        return {"plug_uid": plug_uid, "previous_wh": prev_wh, "new_wh": val_wh, "new_kwh": round(val_wh / 1000.0, 3)}
+
     def rollback_plug_decision(self, plug_uid: str) -> Dict[str, Any]:
         with self._lock:
             cur = self.decisions.get(plug_uid)
@@ -1572,8 +1939,16 @@ class SEMNetworkController:
             tower_uids = list(self.towers.keys())
             decisions_vals = list(self.decisions.values())
             reg_map = copy.deepcopy(self.plug_registry)
+            release_by_tower = {
+                t_uid: sorted(list(macs))
+                for t_uid, macs in self._pending_pin_release_by_tower.items()
+                if macs
+            }
+            self._pending_pin_release_by_tower.clear()
 
         pools: Dict[str, List[Dict[str, Any]]] = {t_uid: [] for t_uid in tower_uids}
+        for t_uid in release_by_tower.keys():
+            pools.setdefault(t_uid, [])
         for d in decisions_vals:
             t_uid = str(d.get("assigned_tower_uid", ""))
             p_uid = str(d.get("plug_uid", ""))
@@ -1589,7 +1964,98 @@ class SEMNetworkController:
                 )
 
         for t_uid, items in pools.items():
-            self._publish_json(f"sem6000/towers/{t_uid}/assigned_pool", {"plugs": items}, retain=True)
+            payload_obj: Dict[str, Any] = {"plugs": items}
+            rel_macs = release_by_tower.get(t_uid)
+            if rel_macs:
+                payload_obj["release_pin_macs"] = rel_macs
+            self._publish_json(f"sem6000/towers/{t_uid}/assigned_pool", payload_obj, retain=True)
+
+    def _persist_park_pin_in_env_file(self, clean_hex: str) -> None:
+        if not self.env_file:
+            return
+        lines: List[str] = []
+        found = False
+        if self.env_file.exists():
+            for raw_line in self.env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("SEM_PARK_PIN_HEX="):
+                    lines.append(f"SEM_PARK_PIN_HEX='{clean_hex}'")
+                    found = True
+                else:
+                    lines.append(raw_line)
+        else:
+            lines.extend(
+                [
+                    "# Configuration locale sécurisée SEMNetworkController (permissions 0600, hors Git)",
+                    f"SEM_MQTT_HOSTS={','.join(self.broker_hosts)}",
+                    f"SEM_MQTT_PORT={self.broker_port}",
+                    f"SEM_MQTT_USER={self.mqtt_user}",
+                ]
+            )
+            if self.mqtt_password:
+                lines.append(f"SEM_MQTT_PASSWORD='{self.mqtt_password}'")
+        if not found:
+            lines.append(f"SEM_PARK_PIN_HEX='{clean_hex}'")
+        self.env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            os.chmod(self.env_file, 0o600)
+        except OSError:
+            pass
+
+    def set_park_pin_hex(self, new_pin_hex: str, *, actor: str = "admin") -> Dict[str, Any]:
+        """Met à jour le secret PIN 32 bits du parc dans webapp/.env (0600) et le pousse en non-retained aux Tours."""
+        pin_int = parse_pin_hex32(new_pin_hex)
+        clean_hex = f"{pin_int:08X}"
+        new_tag = compute_pin_fingerprint_tag(pin_int)
+        locks_app = (pin_int != 0) and pin_has_non_bcd_hex_digit(clean_hex)
+
+        with self._lock:
+            prev_tag = compute_pin_fingerprint_tag(self._park_pin_int)
+            self._park_pin_int = pin_int
+            self._park_pin_hex = clean_hex
+            os.environ["SEM_PARK_PIN_HEX"] = clean_hex
+            tower_uids = list(self.towers.keys())
+            now = time.time()
+            for t_uid in tower_uids:
+                self._last_pin_autopush_by_tower[t_uid] = now
+
+        self._persist_park_pin_in_env_file(clean_hex)
+
+        # SÉCURITÉ : Envoi strictement en retain=False pour qu'aucun secret ne réside sur Mosquitto !
+        for t_uid in tower_uids:
+            self._publish_json(
+                f"sem6000/towers/{t_uid}/cmd/pin",
+                {"new_pin_hex": clean_hex},
+                retain=False,
+                qos=1,
+            )
+
+        summary = (
+            f"Code PIN 32 bits du parc mis à jour ({prev_tag} -> {new_tag}) : sauvegardé dans webapp/.env (0600) "
+            f"et poussé en non-retained à {len(tower_uids)} Tour(s)."
+            if pin_int != 0
+            else f"Code PIN du parc ramené à la valeur d'usine 0000 ({prev_tag} -> 0000_USINE) sur {len(tower_uids)} Tour(s)."
+        )
+        ev = self.store.add_audit_event(
+            pillar="POLICY",
+            category="PARK_PIN_UPDATED",
+            actor=actor,
+            summary_fr=summary,
+            details={
+                "previous_pin_tag": prev_tag,
+                "park_pin_tag": new_tag,
+                "locks_mobile_app": locks_app,
+                "towers_notified": tower_uids,
+            },
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("security_updated")
+        return {
+            "park_pin_configured": pin_int != 0,
+            "park_pin_tag": new_tag,
+            "locks_mobile_app": locks_app,
+            "towers_notified": len(tower_uids),
+        }
 
     def approve_recommendation(self, rec_id: str, pin_after: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -1693,6 +2159,241 @@ class SEMNetworkController:
                 updated_count += 1
 
         return updated_count
+
+    # ------------------------------------------------------------------
+    # Mise à jour Firmware Sans Fil (OTA HTTP + Manifeste Scellé + Jeton Éphémère)
+    # ------------------------------------------------------------------
+    def _extract_embedded_fw_manifest(self, raw_bytes: bytes) -> Dict[str, Any]:
+        """
+        Extrait de manière 100 % déterministe le cartouche binaire scellé en .rodata :
+          @@SEM6000_FW_MANIFEST|fw=X.Y.Z|tower=A.B.C|managed=D.E.F|device=G.H.I|END@@
+        Fallback strict (uniquement pour les images pré-v0.2.4 dépourvues de manifeste) :
+          chaîne C isolée par octets nuls \\x000.2.x\\x00.
+        """
+        m = re.search(
+            rb"@@SEM6000_FW_MANIFEST"
+            rb"\|fw=([0-9]+\.[0-9]+\.[0-9]+)"
+            rb"\|tower=([0-9]+\.[0-9]+\.[0-9]+)"
+            rb"\|managed=([0-9]+\.[0-9]+\.[0-9]+)"
+            rb"\|device=([0-9]+\.[0-9]+\.[0-9]+)"
+            rb"\|END@@",
+            raw_bytes,
+        )
+        if m:
+            fw = m.group(1).decode("ascii")
+            tw = m.group(2).decode("ascii")
+            mg = m.group(3).decode("ascii")
+            dv = m.group(4).decode("ascii")
+            return {
+                "fw_version_hint": fw,
+                "manifest_verified": True,
+                "layers": {"node": fw, "tower": tw, "managed": mg, "device": dv},
+            }
+
+        # Repli strict uniquement pour un binaire antérieur à v0.2.4 (ex: v0.2.3 déjà présent sur disque)
+        legacy_candidates = re.findall(rb"\x00(0\.[2-9]\.[0-9]+)\x00", raw_bytes)
+        if legacy_candidates:
+            best = max(
+                (c.decode("ascii") for c in legacy_candidates),
+                key=lambda s: tuple(int(x) for x in s.split(".")),
+            )
+            return {"fw_version_hint": best, "manifest_verified": False, "layers": {}}
+
+        return {"fw_version_hint": "", "manifest_verified": False, "layers": {}}
+
+    def stage_ota_firmware_bytes(self, raw_bytes: bytes, source_name: str = "firmware.bin") -> Dict[str, Any]:
+        if not self.ota_staging_dir:
+            raise ValueError("Répertoire OTA non configuré.")
+        size_b = len(raw_bytes)
+        if size_b < 200_000 or size_b > 3_145_728:
+            raise ValueError(
+                f"Taille binaire invalide ({size_b} octets) : un firmware ESP32-S3 doit faire entre 200 Ko et 3 Mo."
+            )
+        if raw_bytes[0] != 0xE9:
+            raise ValueError("Fichier invalide : octet magique ESP32 (0xE9) absent en tête du binaire.")
+
+        self.ota_staging_dir.mkdir(parents=True, exist_ok=True)
+        bin_path = self.ota_staging_dir / "firmware.bin"
+        meta_path = self.ota_staging_dir / "firmware.json"
+
+        md5_hex = hashlib.md5(raw_bytes).hexdigest()
+        sha256_short = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        manifest = self._extract_embedded_fw_manifest(raw_bytes)
+        fw_hint = manifest["fw_version_hint"]
+        clean_name = Path(source_name or "firmware.bin").name[:80]
+
+        meta = {
+            "filename": clean_name,
+            "source_name": source_name,
+            "size_bytes": size_b,
+            "md5": md5_hex,
+            "sha256_short": sha256_short,
+            "fw_version_hint": fw_hint,
+            "manifest_verified": manifest["manifest_verified"],
+            "layers": manifest["layers"],
+            "staged_at": now_iso_local(),
+        }
+        bin_path.write_bytes(raw_bytes)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if manifest["manifest_verified"]:
+            ver_txt = f" (manifeste scellé v{fw_hint})"
+        elif fw_hint:
+            ver_txt = f" (image pré-v0.2.4 : v{fw_hint})"
+        else:
+            ver_txt = ""
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="OTA_FIRMWARE_STAGED",
+            actor="admin",
+            summary_fr=f"Firmware OTA '{clean_name}'{ver_txt} prêt au déploiement ({size_b // 1024} Ko, MD5 {md5_hex[:8]}…).",
+            details=meta,
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("ota_staged")
+        return meta
+
+    def stage_ota_from_local_pio_build(self) -> Dict[str, Any]:
+        if not self.pio_default_bin_path or not self.pio_default_bin_path.exists():
+            raise ValueError(
+                "Aucun binaire PlatformIO local trouvé (.pio/build/exp-27-tower-domoticz/firmware.bin)."
+            )
+        raw = self.pio_default_bin_path.read_bytes()
+        return self.stage_ota_firmware_bytes(raw, source_name="build PlatformIO (exp-27-tower-domoticz)")
+
+    def get_ota_catalog_info(self) -> Dict[str, Any]:
+        staged: Optional[Dict[str, Any]] = None
+        if self.ota_staging_dir:
+            bin_path = self.ota_staging_dir / "firmware.bin"
+            meta_path = self.ota_staging_dir / "firmware.json"
+            if bin_path.exists() and meta_path.exists():
+                try:
+                    staged = json.loads(meta_path.read_text(encoding="utf-8"))
+                    # Migration transparente d'un firmware.json généré par l'ancienne heuristique v0.2.3
+                    if isinstance(staged, dict) and "manifest_verified" not in staged:
+                        manifest = self._extract_embedded_fw_manifest(bin_path.read_bytes())
+                        staged.update(manifest)
+                        meta_path.write_text(json.dumps(staged, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    staged = None
+
+        local_pio: Dict[str, Any] = {"available": False}
+        if self.pio_default_bin_path and self.pio_default_bin_path.exists():
+            try:
+                st = self.pio_default_bin_path.stat()
+                raw_local = self.pio_default_bin_path.read_bytes()
+                manifest_local = self._extract_embedded_fw_manifest(raw_local)
+                local_pio = {
+                    "available": True,
+                    "size_bytes": int(st.st_size),
+                    "mtime_iso": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
+                    "md5": hashlib.md5(raw_local).hexdigest(),
+                    **manifest_local,
+                }
+            except Exception:
+                local_pio = {"available": False}
+
+        return {"staged": staged, "local_pio_build": local_pio}
+
+    def _detect_lan_ip_for_target(self, target_ip: str) -> str:
+        override = os.environ.get("SEM_OTA_PUBLIC_HOST", "").strip()
+        if override:
+            return override
+        probe_target = target_ip if (target_ip and target_ip != "0.0.0.0") else self.active_broker_host
+        for cand in (probe_target, self.active_broker_host, "192.168.2.38", "8.8.8.8"):
+            if not cand or cand == "127.0.0.1":
+                continue
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    s.connect((cand, 1883))
+                    local_ip = s.getsockname()[0]
+                finally:
+                    s.close()
+                if local_ip and not local_ip.startswith("127."):
+                    return local_ip
+            except OSError:
+                continue
+        raise ValueError(
+            "Impossible de déterminer l'IP réseau locale de cette machine pour servir le firmware OTA "
+            "(renseignez SEM_OTA_PUBLIC_HOST ou lancez la Console hors 127.0.0.1)."
+        )
+
+    def trigger_tower_ota(self, tower_uid: str, *, host_override: str = "") -> Dict[str, Any]:
+        if not self.ota_staging_dir:
+            raise ValueError("Répertoire OTA non configuré.")
+        bin_path = self.ota_staging_dir / "firmware.bin"
+        meta_path = self.ota_staging_dir / "firmware.json"
+        if not bin_path.exists() or not meta_path.exists():
+            raise ValueError("Aucun firmware OTA n'est chargé. Importez un .bin ou chargez le build PlatformIO local.")
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        with self._lock:
+            t = self.towers.get(tower_uid)
+            if not t:
+                raise ValueError(f"Tour '{tower_uid}' introuvable.")
+            if t.get("status") != "online":
+                raise ValueError(f"La Tour '{t.get('friendly_name', tower_uid)}' est hors ligne.")
+            cfg = t.get("config_current", {})
+            if not cfg.get("fw_version"):
+                raise ValueError(
+                    f"La Tour '{t.get('friendly_name', tower_uid)}' exécute un firmware antérieur à v0.2.3 : "
+                    f"un dernier flash USB est nécessaire pour activer l'OTA."
+                )
+            tower_ip = str(cfg.get("ip") or "")
+            fname = t.get("friendly_name", tower_uid)
+
+        server_ip = host_override.strip() or self._detect_lan_ip_for_target(tower_ip)
+        token = secrets.token_urlsafe(18)
+        now = time.time()
+        with self._lock:
+            # Purger les jetons expirés et enregistrer le nouveau jeton valable 10 minutes
+            self._ota_tokens = {k: exp for k, exp in self._ota_tokens.items() if exp > now}
+            self._ota_tokens[token] = now + 600.0
+
+        ota_url = f"http://{server_ip}:{self.http_port}/api/ota/firmware.bin?token={token}"
+        cmd_payload = {
+            "url": ota_url,
+            "md5": meta["md5"],
+            "size": int(meta["size_bytes"]),
+        }
+
+        with self._lock:
+            self.towers[tower_uid]["ota_status"] = {
+                "tower_uid": tower_uid,
+                "state": "queued",
+                "progress_pct": 0,
+                "message": f"Ordre OTA envoyé ({server_ip}:{self.http_port})...",
+                "_rx_ts": now,
+            }
+
+        self._publish_json(f"sem6000/towers/{tower_uid}/cmd/ota", cmd_payload, retain=False, qos=1)
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="TOWER_OTA_TRIGGERED",
+            actor="admin",
+            target_uid=tower_uid,
+            summary_fr=(
+                f"Mise à jour OTA déclenchée sur {fname} ({tower_uid}) depuis http://{server_ip}:{self.http_port} "
+                f"({meta['size_bytes'] // 1024} Ko, MD5 {meta['md5'][:8]}…)."
+            ),
+            details={"tower_uid": tower_uid, "server_host": server_ip, "md5": meta["md5"], "size_bytes": meta["size_bytes"]},
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("tower_ota")
+        return {"tower_uid": tower_uid, "server_host": server_ip, "md5": meta["md5"], "size_bytes": meta["size_bytes"]}
+
+    def validate_ota_token(self, token: str) -> Optional[Path]:
+        if not token or not self.ota_staging_dir:
+            return None
+        now = time.time()
+        with self._lock:
+            self._ota_tokens = {k: exp for k, exp in self._ota_tokens.items() if exp > now}
+            exp = self._ota_tokens.get(token)
+        if not exp or exp <= now:
+            return None
+        bin_path = self.ota_staging_dir / "firmware.bin"
+        return bin_path if bin_path.exists() else None
 
     # ------------------------------------------------------------------
     # Diffusion Temps Réel Server-Sent Events (SSE)

@@ -7,9 +7,11 @@ let appState = {
   plugs: [],
   policy: null,
   recommendations: [],
+  security: { park_pin_configured: false, park_pin_tag: "0000_USINE", locks_mobile_app: false },
 };
 
 let currentPlugFilter = "ALL";
+let currentPlugSort = localStorage.getItem("sem_plug_sort") || "TOWER_NAME";
 let currentEditingPlugUid = null;
 let policyFormDirty = false;
 let towersGridPointerDown = false;
@@ -188,7 +190,26 @@ function renderMatrix() {
     currentPlugFilter === "ALL" ? true : p.admin_state === currentPlugFilter
   );
 
-  if (filtered.length === 0) {
+  const stateRank = { MANAGED: 0, DISCOVERED: 1, IGNORED: 2 };
+  const sorted = [...filtered].sort((a, b) => {
+    if (currentPlugSort === "NAME_AZ") {
+      const nCmp = String(a.friendly_name || "").localeCompare(String(b.friendly_name || ""), "fr", { sensitivity: "base" });
+      if (nCmp !== 0) return nCmp;
+      return String(a.mac || "").localeCompare(String(b.mac || ""));
+    }
+    const rA = stateRank[a.admin_state] ?? 1;
+    const rB = stateRank[b.admin_state] ?? 1;
+    if (rA !== rB) return rA - rB;
+    const tA = a.assigned_tower_uid ? towerNameByUid(a.assigned_tower_uid) : "";
+    const tB = b.assigned_tower_uid ? towerNameByUid(b.assigned_tower_uid) : "";
+    const tCmp = tA.localeCompare(tB, "fr", { sensitivity: "base" });
+    if (tCmp !== 0) return tCmp;
+    const nCmp = String(a.friendly_name || "").localeCompare(String(b.friendly_name || ""), "fr", { sensitivity: "base" });
+    if (nCmp !== 0) return nCmp;
+    return String(a.mac || "").localeCompare(String(b.mac || ""));
+  });
+
+  if (sorted.length === 0) {
     tbody.innerHTML = `<tr><td colspan="${4 + towers.length}" class="muted" style="text-align:center;padding:26px;">
       Aucune prise SEM6000 dans ce filtre pour le moment.
     </td></tr>`;
@@ -202,7 +223,7 @@ function renderMatrix() {
   };
 
   let rowsHtml = "";
-  for (const p of filtered) {
+  for (const p of sorted) {
     const hwCls = p.hw === "3.0" ? "hw-pill hw3" : "hw-pill";
     const repLed = p.hardware_reported?.led_ring_enabled;
     const desLed = p.hardware_config?.led_ring_enabled;
@@ -214,11 +235,18 @@ function renderMatrix() {
         : desLed === false
         ? "🌑 LED off (consigne)"
         : "";
+    const repPinLocked = p.hardware_reported?.pin_locked_32;
+    const pinIcon =
+      repPinLocked === true
+        ? "🔒 PIN32"
+        : repPinLocked === false
+        ? "🔓 0000"
+        : "";
     rowsHtml += `<tr>
       <td class="plug-title-cell">
         <strong data-open-plug="${esc(p.plug_uid)}">${esc(p.friendly_name)}</strong>
         ${p.pinned_tower_uid ? '<span title="Épinglée sur sa Tour">📌</span>' : ""}
-        <div class="mono muted">${esc(p.mac)} ${ledIcon ? "· " + ledIcon : ""}</div>
+        <div class="mono muted">${esc(p.mac)}${pinIcon ? " · " + pinIcon : ""}${ledIcon ? " · " + ledIcon : ""}</div>
       </td>
       <td><span class="${hwCls}">HW ${esc(p.hw)}</span></td>
       <td><span class="state-pill ${esc(p.admin_state)}">${stateLabels[p.admin_state] || esc(p.admin_state)}</span></td>`;
@@ -320,7 +348,15 @@ function buildTowerTelemetryHtml(t) {
   const heapKb = tel.free_heap_b ? (tel.free_heap_b / 1024).toFixed(1) + " Ko" : "—";
   const wifiSsid = tel.wifi_ssid || cfg.active_wifi_ssid || "—";
   const wifiRssi = tel.wifi_rssi !== undefined ? `${tel.wifi_rssi} dBm` : "—";
-  const wifi2 = cfg.wifi_secondary_configured ? "✅ Configuré en NVS" : "Non configuré";
+  const activeSlotLabel = cfg.wifi_secondary_configured
+    ? cfg.active_wifi_slot === "secondary"
+      ? " [Secondaire]"
+      : " [Primaire]"
+    : "";
+  const secSsid = cfg.wifi_secondary_ssid || "";
+  const wifi2 = cfg.wifi_secondary_configured
+    ? `✅ ${esc(secSsid || "Configuré en NVS")}${cfg.wifi_preferred === "secondary" ? " ⭐ (Préféré)" : ""}`
+    : "Non configuré";
   const uptime = tel.uptime_s ? formatDuration(tel.uptime_s) : "—";
   const mInfo = towerModeInfo(t);
   const frames = mInfo.isSleeping
@@ -329,17 +365,91 @@ function buildTowerTelemetryHtml(t) {
     ? `${tel.sem_frames || 0} SEM / ${tel.ble_frames} BLE`
     : "—";
 
+  const pinTag = cfg.park_pin_tag || "0000_USINE";
+  const expectedTag = appState.security?.park_pin_tag || "0000_USINE";
+  const pinBadge =
+    pinTag === "0000_USINE"
+      ? "🔓 0000 (Usine)"
+      : pinTag === expectedTag
+      ? `🔒 ${esc(pinTag)} ✅`
+      : `🔒 ${esc(pinTag)} ⏳`;
+
+  const fwVer = cfg.fw_version || "";
+  const partLbl = cfg.ota_partition || "";
+  const fwHtml = fwVer
+    ? `v${esc(fwVer)}${partLbl ? " (" + esc(partLbl) + ")" : ""}`
+    : `<span class="muted">&lt; v0.2.3 (1er flash USB requis)</span>`;
+
   return `
     <div class="kv-item"><span>Adresse IP &amp; Broker</span><strong>${esc(cfg.ip || "—")} &rarr; ${esc(cfg.broker || "—")}</strong></div>
-    <div class="kv-item"><span>Wi-Fi Actif &amp; Signal</span><strong>${esc(wifiSsid)} (${esc(wifiRssi)})</strong></div>
+    <div class="kv-item"><span>Wi-Fi Actif &amp; Signal</span><strong>${esc(wifiSsid)}${esc(activeSlotLabel)} (${esc(wifiRssi)})</strong></div>
     <div class="kv-item"><span>Wi-Fi Secondaire (Secours)</span><strong>${wifi2}</strong></div>
     <div class="kv-item"><span>Mémoire SRAM Libre &amp; Uptime</span><strong>${heapKb} · ${uptime}</strong></div>
     <div class="kv-item"><span>État Radio Bluetooth (BLE)</span><strong>${frames}</strong></div>
-    <div class="kv-item"><span>Pool Géré / Prises Vues</span><strong>${t.assigned_count || 0} gérée(s) · ${mInfo.isSleeping ? "—" : (t.unassigned_count || 0) + " hors pool"}</strong></div>
+    <div class="kv-item"><span>Pool Géré / Secret PIN NVS</span><strong>${t.assigned_count || 0} gérée(s) · ${pinBadge}</strong></div>
+    <div class="kv-item"><span>Firmware &amp; Partition OTA</span><strong>${fwHtml}</strong></div>
   `;
 }
 
+function renderOtaRepoBox() {
+  const box = document.getElementById("otaRepoStatusBox");
+  const localBtn = document.getElementById("btnStageLocalBuild");
+  const pickBtn = document.getElementById("btnPickOtaFile");
+  if (!box) return;
+  const ota = appState.ota || {};
+  const staged = ota.staged;
+  const local = ota.local_pio_build || {};
+
+  // Sur Raspberry Pi 4 (hors poste de compilation PlatformIO), masquer le bouton local au lieu de le laisser grisé
+  if (localBtn) {
+    localBtn.classList.toggle("hidden", !local.available);
+    localBtn.disabled = !local.available;
+    localBtn.title = local.available
+      ? `Charger .pio/build/exp-27-tower-domoticz/firmware.bin (${Math.round(local.size_bytes / 1024)} Ko)`
+      : "";
+  }
+  if (pickBtn) {
+    pickBtn.className = local.available ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
+  }
+
+  let stagedHtml = "";
+  if (staged) {
+    let verBadge = "";
+    if (staged.fw_version_hint) {
+      if (staged.manifest_verified && staged.layers) {
+        const ly = staged.layers;
+        verBadge = ` · 🔒 <strong>Manifeste scellé : <code>v${esc(staged.fw_version_hint)}</code></strong> <span class="muted">(Tour v${esc(ly.tower)} · Managed v${esc(ly.managed)} · BLE v${esc(ly.device)})</span>`;
+      } else {
+        verBadge = ` · Version <code>v${esc(staged.fw_version_hint)}</code> <span class="muted">(image pré-v0.2.4 sans manifeste scellé)</span>`;
+      }
+    }
+    const onlineTowers = appState.towers.filter((t) => t.status === "online");
+    let fleetAlignHtml = "";
+    if (staged.fw_version_hint && onlineTowers.length > 0) {
+      const sameCount = onlineTowers.filter((t) => t.config_current?.fw_version === staged.fw_version_hint).length;
+      fleetAlignHtml =
+        sameCount === onlineTowers.length
+          ? `<div style="margin-top:4px;color:#4ade80;">✅ Cohérence flotte : ${sameCount}/${onlineTowers.length} Tour(s) en ligne exécutent exactement <code>v${esc(staged.fw_version_hint)}</code>.</div>`
+          : `<div style="margin-top:4px;color:#38bdf8;">⬆️ Déploiement disponible : ${onlineTowers.length - sameCount} Tour(s) en ligne sur une version différente de <code>v${esc(staged.fw_version_hint)}</code>.</div>`;
+    }
+    stagedHtml = `✅ <strong>Image prête dans le dépôt :</strong> <code>${esc(staged.filename)}</code> · ${(staged.size_bytes / 1024).toFixed(1)} Ko · MD5 <code>${esc(String(staged.md5 || "").slice(0, 10))}…</code>${verBadge} <span class="muted">(chargée le ${esc(staged.staged_at)})</span>${fleetAlignHtml}`;
+  } else {
+    stagedHtml = `ℹ️ <strong>Aucun binaire chargé dans le dépôt OTA.</strong> Importez le fichier <code>.pio/build/exp-27-tower-domoticz/firmware.bin</code> compilé sur votre PC.`;
+  }
+
+  let localHtml = "";
+  if (local.available) {
+    const differs = !staged || staged.md5 !== local.md5;
+    localHtml = `<div class="muted" style="margin-top:4px;">⚡ Build PlatformIO local détecté sur cette machine : ${(local.size_bytes / 1024).toFixed(1)} Ko · MD5 <code>${esc(String(local.md5 || "").slice(0, 10))}…</code>${
+      local.fw_version_hint ? ` · <code>v${esc(local.fw_version_hint)}</code>` : ""
+    } (${differs ? "⚠️ plus récent / différent du dépôt" : "identique au dépôt"})</div>`;
+  }
+
+  box.innerHTML = `<div style="font-size:0.84rem;line-height:1.5;"><div>${stagedHtml}</div>${localHtml}</div>`;
+}
+
 function renderTowers() {
+  renderOtaRepoBox();
   const grid = document.getElementById("towersGrid");
   if (!grid) return;
 
@@ -377,6 +487,25 @@ function renderTowers() {
     const disAttr = pend ? "disabled" : "";
     const pollSec = cfg.poll_period_sec ?? 30;
     const silSec = cfg.adv_silence_sec ?? 8;
+    const otaSt = t.ota_status || {};
+    const otaActive = ["queued", "starting", "downloading", "rebooting"].includes(otaSt.state);
+    const hasOtaStaged = Boolean(appState.ota?.staged);
+    const canOta = t.status === "online" && Boolean(cfg.fw_version) && hasOtaStaged && !otaActive && !pend;
+    let otaTitle = "Lancer la mise à jour firmware sans fil (OTA HTTP)";
+    if (t.status !== "online") otaTitle = "Tour hors ligne";
+    else if (!cfg.fw_version) otaTitle = "Firmware < v0.2.3 : un dernier flash USB est requis pour activer l'OTA";
+    else if (!hasOtaStaged) otaTitle = "Chargez d'abord un firmware .bin dans le Dépôt OTA ci-dessus";
+    else if (otaActive) otaTitle = "Mise à jour OTA déjà en cours…";
+
+    let otaBannerHtml = "";
+    if (otaSt && otaSt.state) {
+      const pct = Math.max(0, Math.min(100, Number(otaSt.progress_pct || 0)));
+      const boxCls = otaSt.state === "error" ? "error" : otaSt.state === "done" ? "done" : "";
+      otaBannerHtml = `<div class="ota-progress-box ${boxCls}">
+        <div><strong>🚀 OTA (${esc(otaSt.state)}) :</strong> ${esc(otaSt.message || "")}${otaActive ? ` (${pct}%)` : ""}</div>
+        ${otaActive ? `<div class="ota-bar-track"><div class="ota-bar-fill" style="width:${pct}%"></div></div>` : ""}
+      </div>`;
+    }
 
     html += `<div class="card">
       <div class="tower-card-hdr">
@@ -393,6 +522,8 @@ function renderTowers() {
         ${buildTowerTelemetryHtml(t)}
       </div>
 
+      ${otaBannerHtml}
+
       <div class="op-group-box">
         <div class="op-group-title">État Global &amp; Cycle de Vie (Réserve Auto-Réveillable)</div>
         <div class="mode-btn-bar" style="margin-bottom:0;">
@@ -403,6 +534,7 @@ function renderTowers() {
               ? `<button class="btn btn-success btn-sm" data-tower-cmd="${esc(t.tower_uid)}" data-mode="Reveiller">☀️ Réveiller la Tour (Remettre en service)</button>`
               : `<button class="btn btn-warning btn-sm" data-tower-sleep="${esc(t.tower_uid)}">🌙 Mettre en sommeil (Réserve)</button>`
           }
+          <button class="btn btn-primary btn-sm" data-tower-ota="${esc(t.tower_uid)}" ${canOta ? "" : "disabled"} title="${esc(otaTitle)}">🚀 Mettre à jour (OTA)</button>
           <button class="btn btn-danger btn-sm" data-tower-cmd="${esc(t.tower_uid)}" data-mode="Reboot" ${disAttr}>🔄 Redémarrer (Reboot)</button>
         </div>
       </div>
@@ -436,7 +568,22 @@ function renderTowers() {
       </form>
 
       <details class="wifi-drawer">
-        <summary>🔐 Configurer le Double Profil Wi-Fi NVS (envoi sécurisé non-retained)</summary>
+        <summary>🔐 Profils Wi-Fi NVS &amp; Bascule Primaire / Secondaire (sans exposition des secrets)</summary>
+        ${
+          cfg.wifi_secondary_configured
+            ? `<div class="op-group-box" style="margin-top:10px;margin-bottom:8px;">
+                <div class="op-group-title">Pilotage &amp; Test de Bascule (Repli automatique sur l'autre réseau en cas d'échec)</div>
+                <div class="muted" style="font-size:0.78rem;margin-bottom:7px;">
+                  Préférence NVS actuelle : <strong>${cfg.wifi_preferred === "secondary" ? "Secondaire (" + esc(cfg.wifi_secondary_ssid || "?") + ")" : "Primaire (" + esc(cfg.wifi_primary_ssid || "?") + ")"}</strong>
+                </div>
+                <div class="mode-btn-bar" style="margin-bottom:0;">
+                  <button type="button" class="btn ${cfg.active_wifi_slot === "primary" ? "btn-success" : "btn-secondary"} btn-sm" data-wifi-switch="${esc(t.tower_uid)}" data-prefer="primary">📶 Basculer sur Primaire</button>
+                  <button type="button" class="btn ${cfg.active_wifi_slot === "secondary" ? "btn-success" : "btn-warning"} btn-sm" data-wifi-switch="${esc(t.tower_uid)}" data-prefer="secondary">📶 Basculer sur Secondaire</button>
+                  <button type="button" class="btn btn-danger btn-sm" data-wifi-clear2="${esc(t.tower_uid)}">🗑️ Effacer Secondaire</button>
+                </div>
+              </div>`
+            : ""
+        }
         <form class="tower-wifi-form" data-tower-uid="${esc(t.tower_uid)}" style="margin-top:10px;">
           <div class="form-row-2">
             <label>SSID Wi-Fi Primaire
@@ -448,7 +595,7 @@ function renderTowers() {
           </div>
           <div class="form-row-2">
             <label>SSID Wi-Fi Secondaire (Secours)
-              <input type="text" name="wifi2_ssid" placeholder="SSID Box de secours / Partage 4G" />
+              <input type="text" name="wifi2_ssid" value="${esc(cfg.wifi_secondary_ssid || "")}" placeholder="SSID Box de secours / Partage 4G" />
             </label>
             <label>Mot de passe Secondaire
               <input type="password" name="wifi2_pass" placeholder="Mot de passe secondaire" />
@@ -499,7 +646,68 @@ function renderRecommendations() {
   box.innerHTML = html;
 }
 
-/* ---------------- ONGLET 4 : POLITIQUES & AUDIT ---------------- */
+/* ---------------- ONGLET 4 : SÉCURITÉ PIN 32 BITS, POLITIQUES & AUDIT ---------------- */
+function renderSecurityPinStatus() {
+  const box = document.getElementById("securityPinStatusBox");
+  if (!box) return;
+  const sec = appState.security || {};
+  const tag = sec.park_pin_tag || "0000_USINE";
+  const configured = Boolean(sec.park_pin_configured);
+  const locksApp = Boolean(sec.locks_mobile_app);
+
+  const headHtml = configured
+    ? `🔒 <strong>Verrouillage 32 bits actif</strong> — Empreinte non réversible : <code class="mono">${esc(tag)}</code> ${
+        locksApp
+          ? "(✅ Contient A..F : cadenas rouge exclusif dans l'app smartphone Voltcraft)"
+          : "(⚠️ Chiffres 0..9 uniquement : pensez à inclure A..F pour bloquer le clavier smartphone)"
+      }`
+    : `🔓 <strong>Mode usine actif (<code>0000_USINE</code>)</strong> — Les prises utilisent actuellement le code par défaut <code>0000</code>.`;
+
+  const towersHtml =
+    appState.towers.length === 0
+      ? `<span class="muted">Aucune Tour détectée.</span>`
+      : appState.towers
+          .map((t) => {
+            const tTag = t.config_current?.park_pin_tag;
+            if (!tTag) {
+              return `<span><strong>${esc(t.friendly_name)}</strong> : <span class="muted">firmware antérieur à v0.2.1 (à reflasher)</span></span>`;
+            }
+            const aligned = tTag === tag;
+            return `<span><strong>${esc(t.friendly_name)}</strong> : <code>${esc(tTag)}</code> ${
+              aligned ? "✅ alignée" : "⏳ synchro en cours"
+            }</span>`;
+          })
+          .join(" &nbsp;·&nbsp; ");
+
+  const lockedPlugs = appState.plugs.filter((p) => p.admin_state === "MANAGED" && p.hardware_reported?.pin_locked_32 === true).length;
+  const managedPlugs = appState.plugs.filter((p) => p.admin_state === "MANAGED").length;
+
+  box.innerHTML = `
+    <div style="font-size:0.85rem;line-height:1.6;">
+      <div>${headHtml}</div>
+      <div>🗼 <strong>Alignement NVS des Tours :</strong> ${towersHtml}</div>
+      <div>🔌 <strong>Prises gérées verrouillées en PIN 32 bits :</strong> <strong>${lockedPlugs} / ${managedPlugs}</strong> (la rotation s'effectue automatiquement au cycle BLE suivant)</div>
+    </div>
+  `;
+}
+
+function generateRandomHexPin32WithHexLetter() {
+  const hexChars = "0123456789ABCDEF";
+  const letters = "ABCDEF";
+  const arr = new Uint8Array(8);
+  if (window.crypto && window.crypto.getRandomValues) {
+    window.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < 8; i++) arr[i] = Math.floor(Math.random() * 256);
+  }
+  const chars = Array.from(arr, (b) => hexChars[b % 16]);
+  if (!chars.some((c) => letters.includes(c))) {
+    const pos = arr[0] % 8;
+    chars[pos] = letters[arr[1] % 6];
+  }
+  return chars.join("");
+}
+
 function populatePolicyFormIfClean() {
   if (policyFormDirty || !appState.policy) return;
   const p = appState.policy;
@@ -633,10 +841,18 @@ function renderModalLiveHardwareBox(p) {
       : `⏳ Nettoyage des automatismes internes en cours…`
     : `⏳ Sera vérifié dès la 1re session GATT`;
 
+  const pinStatusHtml =
+    rep.pin_locked_32 === true
+      ? `🔒 Verrouillée avec le code PIN 32 bits du parc (cadenas actif)`
+      : rep.pin_locked_32 === false
+      ? `🔓 Code PIN d'usine <code>0000</code> (accessible app constructeur)`
+      : `⏳ État PIN vérifié au prochain cycle GATT`;
+
   box.innerHTML = `
     <div class="op-group-title">État Matériel Réel &amp; Hygiène Confirmés (Lecture GATT)</div>
     <div style="font-size:0.83rem;line-height:1.55;">
       <div>⚡ <strong>Mesures live :</strong> ${elecHtml}</div>
+      <div>🔐 <strong>Sécurité Code PIN BLE :</strong> ${pinStatusHtml}</div>
       <div>💡 <strong>Statut Anneau LED :</strong> ${ledHtml}</div>
       <div>🧹 <strong>Hygiène Automatismes :</strong> ${hygieneHtml}</div>
     </div>
@@ -705,6 +921,17 @@ async function openPlugModal(plugUid) {
   document.getElementById("mpHcEnd").value = tp.single_window_end || "06:00";
   document.getElementById("mpHcDetails").classList.toggle("hidden", !tp.reduced_period_enabled);
 
+  // Pré-remplissage du tiroir de recalage d'index perpétuel
+  const curKwh =
+    p.live_telemetry?.energy_kwh !== undefined
+      ? Number(p.live_telemetry.energy_kwh).toFixed(3)
+      : p.live_telemetry?.energy_wh !== undefined
+      ? (Number(p.live_telemetry.energy_wh) / 1000.0).toFixed(3)
+      : "0.000";
+  document.getElementById("mpRecalibKwh").value = curKwh;
+  document.getElementById("mpRecalibReason").value = "";
+  document.getElementById("mpRecalibDrawer")?.removeAttribute("open");
+
   document.getElementById("plugModalBackdrop").classList.remove("hidden");
 
   try {
@@ -728,6 +955,7 @@ function applySnapshot(snap) {
   renderMatrix();
   renderTowers();
   renderRecommendations();
+  renderSecurityPinStatus();
   populatePolicyFormIfClean();
   if (currentEditingPlugUid) {
     const curP = appState.plugs.find((x) => x.plug_uid === currentEditingPlugUid);
@@ -772,7 +1000,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Filtres prises
+  // Filtres prises & tri stable
   document.getElementById("plugFilterGroup").addEventListener("click", (ev) => {
     const chip = ev.target.closest(".chip");
     if (!chip) return;
@@ -782,6 +1010,16 @@ document.addEventListener("DOMContentLoaded", () => {
     renderMatrix();
   });
 
+  const plugSortSel = document.getElementById("plugSortSelect");
+  if (plugSortSel) {
+    plugSortSel.value = currentPlugSort;
+    plugSortSel.addEventListener("change", () => {
+      currentPlugSort = plugSortSel.value || "TOWER_NAME";
+      localStorage.setItem("sem_plug_sort", currentPlugSort);
+      renderMatrix();
+    });
+  }
+
   // Pré-remplissage des noms connus
   document.getElementById("btnSeedNames").addEventListener("click", async () => {
     try {
@@ -789,6 +1027,42 @@ document.addEventListener("DOMContentLoaded", () => {
       showToast(`${res.updated_count} prise(s) baptisée(s) depuis le référentiel MAC.`);
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  // Dépôt Firmware OTA (build local PlatformIO ou import fichier .bin)
+  document.getElementById("btnStageLocalBuild")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/ota/stage-local-build");
+      showToast(`Build local chargé pour OTA (${Math.round(res.staged.size_bytes / 1024)} Ko, MD5 ${res.staged.md5.slice(0, 8)}…).`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  const otaFileInput = document.getElementById("otaFileInput");
+  document.getElementById("btnPickOtaFile")?.addEventListener("click", () => {
+    otaFileInput?.click();
+  });
+  otaFileInput?.addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const resp = await fetch("/api/ota/upload", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Filename": file.name,
+        },
+        body: buf,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `Erreur HTTP ${resp.status}`);
+      showToast(`Firmware '${data.staged.filename}' importé (${Math.round(data.staged.size_bytes / 1024)} Ko).`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      otaFileInput.value = "";
     }
   });
 
@@ -849,6 +1123,66 @@ document.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("pointercancel", releaseTowersPointerLock);
 
   towersGrid.addEventListener("click", async (ev) => {
+    const otaBtn = ev.target.closest("[data-tower-ota]");
+    if (otaBtn) {
+      const tUid = otaBtn.dataset.towerOta;
+      const staged = appState.ota?.staged;
+      if (!staged) {
+        showToast("Chargez d'abord un firmware .bin dans le Dépôt OTA.", true);
+        return;
+      }
+      const ok = confirm(
+        `Lancer la mise à jour sans fil (OTA HTTP) de la Tour ${tUid} ?\n\n` +
+          `• Image : ${staged.filename} (${(staged.size_bytes / 1024).toFixed(1)} Ko, MD5 ${staged.md5.slice(0, 8)}…)\n` +
+          `• Le scan BLE sera suspendu ~10-15 s pendant le téléchargement, puis la Tour redémarrera sur la nouvelle partition (avec rollback auto si échec).`
+      );
+      if (!ok) return;
+      try {
+        const res = await apiPost(`/api/towers/${encodeURIComponent(tUid)}/ota`, {});
+        showToast(`Ordre OTA envoyé à ${tUid} (serveur http://${res.server_host})…`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    const wifiSwitchBtn = ev.target.closest("[data-wifi-switch]");
+    if (wifiSwitchBtn) {
+      const tUid = wifiSwitchBtn.dataset.wifiSwitch;
+      const prefer = wifiSwitchBtn.dataset.prefer;
+      const slotFr = prefer === "secondary" ? "Secondaire" : "Primaire";
+      const ok = confirm(
+        `Basculer la Tour ${tUid} sur le Wi-Fi ${slotFr} maintenant et mémoriser ce choix en NVS ?\n\n` +
+          `(Sécurité : si le réseau ${slotFr} échoue dans les 10 secondes, la Tour se repliera automatiquement sur l'autre Wi-Fi.)`
+      );
+      if (!ok) return;
+      try {
+        await apiPost(`/api/towers/${encodeURIComponent(tUid)}/wifi`, {
+          wifi_prefer: prefer,
+          reconnect_now: true,
+        });
+        wifiSwitchBtn.closest("details")?.removeAttribute("open");
+        showToast(`Bascule vers Wi-Fi ${slotFr} demandée à ${tUid}…`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    const wifiClearBtn = ev.target.closest("[data-wifi-clear2]");
+    if (wifiClearBtn) {
+      const tUid = wifiClearBtn.dataset.wifiClear2;
+      if (!confirm(`Effacer le profil Wi-Fi secondaire mémorisé en NVS sur ${tUid} ?`)) return;
+      try {
+        await apiPost(`/api/towers/${encodeURIComponent(tUid)}/wifi`, { wifi2_clear: true });
+        wifiClearBtn.closest("details")?.removeAttribute("open");
+        showToast(`Profil Wi-Fi secondaire effacé sur ${tUid}.`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
     const sleepBtn = ev.target.closest("[data-tower-sleep]");
     if (sleepBtn) {
       const tUid = sleepBtn.dataset.towerSleep;
@@ -1047,6 +1381,56 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("auditPillarFilter").addEventListener("change", loadAuditEvents);
   document.getElementById("btnRefreshAudit").addEventListener("click", loadAuditEvents);
 
+  // Formulaire Sécurité Code PIN 32 bits du Parc
+  const pinInput = document.getElementById("parkPinInput");
+  document.getElementById("btnTogglePinEye")?.addEventListener("click", () => {
+    pinInput.type = pinInput.type === "password" ? "text" : "password";
+  });
+  document.getElementById("btnGenRandomPin")?.addEventListener("click", () => {
+    pinInput.value = generateRandomHexPin32WithHexLetter();
+    pinInput.type = "text";
+    showToast("PIN 32 bits aléatoire généré (notez-le ou cliquez sur Appliquer pour le stocker dans webapp/.env).");
+  });
+  document.getElementById("parkPinForm")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const rawHex = (pinInput.value || "").trim().toUpperCase();
+    if (!/^[0-9A-F]{8}$/.test(rawHex)) {
+      showToast("Format invalide : saisissez exactement 8 caractères hexadécimaux (0..9, A..F).", true);
+      return;
+    }
+    const ok = confirm(
+      `Appliquer ce nouveau code PIN 32 bits à l'ensemble du parc SEM6000 ?\n\n` +
+        `• Sauvegarde locale sécurisée dans webapp/.env (chmod 600, hors Git)\n` +
+        `• Envoi non-retained en NVS à ${appState.towers.length} Tour(s)\n` +
+        `• Rotation automatique à chaud sur toutes les prises Gérées dès leur prochain cycle BLE.`
+    );
+    if (!ok) return;
+    try {
+      const res = await apiPost("/api/security/park-pin", { new_pin_hex: rawHex });
+      pinInput.value = "";
+      pinInput.type = "password";
+      showToast(`Code PIN 32 bits actif (${res.park_pin_tag}) — rotation lancée sur ${res.towers_notified} Tour(s).`);
+      loadAuditEvents();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  document.getElementById("btnResetParkPinDefault")?.addEventListener("click", async () => {
+    const ok = confirm(
+      `Ramener le code PIN de tout le parc SEM6000 à la valeur d'usine 0000 (00000000) ?\n\n` +
+        `Toutes les prises gérées repasseront automatiquement à 0000 lors de leur prochain cycle BLE.`
+    );
+    if (!ok) return;
+    try {
+      await apiPost("/api/security/park-pin", { new_pin_hex: "00000000" });
+      pinInput.value = "";
+      showToast("Retour du parc au PIN usine 0000 demandé aux Tours.");
+      loadAuditEvents();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   // Modal Fiche Prise
   document.getElementById("btnCloseModal").addEventListener("click", closePlugModal);
   document.getElementById("btnCancelModal").addEventListener("click", closePlugModal);
@@ -1068,6 +1452,37 @@ document.addEventListener("DOMContentLoaded", () => {
       await apiPost(`/api/plugs/${encodeURIComponent(currentEditingPlugUid)}/rollback`);
       showToast("Annulation (Rollback) appliquée avec succès.");
       closePlugModal();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnApplyRecalibIndex")?.addEventListener("click", async () => {
+    if (!currentEditingPlugUid) return;
+    const rawVal = document.getElementById("mpRecalibKwh").value;
+    const kwh = Number(rawVal);
+    if (!Number.isFinite(kwh) || kwh < 0) {
+      showToast("Veuillez saisir un index positif valide en kWh (ex: 1.900).", true);
+      return;
+    }
+    const targetWh = Math.round(kwh * 1000);
+    const p = appState.plugs.find((x) => x.plug_uid === currentEditingPlugUid);
+    const curWh = p?.live_telemetry?.energy_wh;
+    const ok = confirm(
+      `Forcer l'index perpétuel de « ${p?.friendly_name || currentEditingPlugUid} » à ${kwh.toFixed(3)} kWh (${targetWh} Wh) ?\n\n` +
+        (curWh !== undefined ? `• Valeur actuelle : ${(Number(curWh) / 1000).toFixed(3)} kWh (${curWh} Wh)\n` : "") +
+        `• Écrase la NVS de la Tour porteuse, purge les anciens plafonds NVS des autres Tours en ligne et met à jour energy_mirror + Domoticz.\n` +
+        `• Assurez-vous que vos Tours ont bien reçu le firmware v0.2.5+ (via OTA) avant d'abaisser un index.`
+    );
+    if (!ok) return;
+    try {
+      const reason = document.getElementById("mpRecalibReason").value || "Recalage manuel administrateur";
+      const res = await apiPost(`/api/plugs/${encodeURIComponent(currentEditingPlugUid)}/set-index`, {
+        index_wh: targetWh,
+        reason_fr: reason,
+      });
+      document.getElementById("mpRecalibDrawer")?.removeAttribute("open");
+      showToast(`Index recalé à ${Number(res.new_kwh).toFixed(3)} kWh (${res.new_wh} Wh) sur toutes les Tours.`);
     } catch (err) {
       showToast(err.message, true);
     }

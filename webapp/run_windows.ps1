@@ -26,11 +26,13 @@ if (-not (Test-Path $VenvPython)) {
 }
 
 $Port = if ($env:SEM_HTTP_PORT) { $env:SEM_HTTP_PORT } else { "8090" }
+$BindHost = if ($env:SEM_HTTP_HOST) { $env:SEM_HTTP_HOST } else { "0.0.0.0" }
 Write-Host ""
 Write-Host "=========================================================================" -ForegroundColor Green
 Write-Host " GatewaySEM6000 - Console Web prete sur : http://127.0.0.1:$Port" -ForegroundColor Green
+Write-Host " Ecoute reseau active ($BindHost`:$Port) pour les mises a jour OTA ESP32" -ForegroundColor Cyan
 Write-Host " (Ctrl+C pour arreter proprement le serveur)" -ForegroundColor Yellow
 Write-Host "=========================================================================" -ForegroundColor Green
 Write-Host ""
 
-& $VenvPython -m uvicorn app:app --host 127.0.0.1 --port $Port
+& $VenvPython -m uvicorn app:app --host $BindHost --port $Port

@@ -16,9 +16,10 @@ sudo -u "${RUN_USER}" "${WEBAPP_DIR}/.venv/bin/pip" install -r "${WEBAPP_DIR}/re
 
 if [ ! -f "${WEBAPP_DIR}/.env" ]; then
     sudo -u "${RUN_USER}" cp "${WEBAPP_DIR}/.env.example" "${WEBAPP_DIR}/.env"
-    chmod 600 "${WEBAPP_DIR}/.env"
-    echo "⚠️  Pensez à renseigner SEM_MQTT_PASSWORD dans ${WEBAPP_DIR}/.env puis relancez : sudo systemctl restart ${SERVICE_NAME}"
+    echo "⚠️  Pensez à renseigner SEM_MQTT_PASSWORD (et SEM_PARK_PIN_HEX ou via l'UI Web) dans ${WEBAPP_DIR}/.env puis relancez : sudo systemctl restart ${SERVICE_NAME}"
 fi
+chown "${RUN_USER}:${RUN_USER}" "${WEBAPP_DIR}/.env"
+chmod 600 "${WEBAPP_DIR}/.env"
 
 echo "[2/3] Création de l'unité systemd /etc/systemd/system/${SERVICE_NAME}.service ..."
 sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" >/dev/null <<EOF

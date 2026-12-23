@@ -37,10 +37,11 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 * `telemetry` (Non-retained, ~20 s) : `uptime_s`, `free_heap_b`, `wifi_ssid`, `wifi_rssi`, `mode`, `pause_rem_s`, `ble_frames`, `sem_frames`, `gatt_sessions`, `skipped_silent`
 * `passive_scan` (`Retained`, ~20 s) : inventaire des prises SEM6000 entendues (`mac`, `hw`, `rssi`, `avg_rssi`, `frames`, `age_s`)
 * `config` (`Retained` ou ponctuel) : `friendly_name`, `poll_period_sec`, `adv_silence_sec`, `operating_mode`
-* `config/current` (`Retained`) : configuration effective persistée en NVS par la Tour
-* `assigned_pool` (`Retained`, Jalon 2) : liste des prises confiées en GATT à cette Tour
-* `active_pool` (`Retained`, Jalon 2) : acquittement des prises effectivement verrouillées par cette Tour
-* `cmd/mode`, `cmd/poll_sec`, `cmd/wifi` (Non-retained : secrets Wi-Fi jamais stockés sur le broker)
+* `config/current` (`Retained`) : configuration effective persistée en NVS par la Tour (`fw_version`, `ota_partition`, `park_pin_tag`, `active_wifi_slot`, `wifi_preferred`, `wifi_secondary_ssid`, `ip`, `broker`)
+* `assigned_pool` (`Retained`) : liste des prises confiées en GATT à cette Tour (+ `release_pin_macs` pour remise à `0000` lors d'une exclusion volontaire)
+* `active_pool` (`Retained`) : acquittement des prises effectivement verrouillées par cette Tour
+* `ota/status` (Non-retained) : progression temps réel d'une mise à jour firmware OTA (`queued`, `downloading`, `verifying`, `rebooting`, `error`)
+* `cmd/mode`, `cmd/poll_sec`, `cmd/wifi`, `cmd/pin`, `cmd/ota` (Non-retained : secrets Wi-Fi, PIN 32 bits et jetons OTA jamais stockés sur le broker)
 
 ### 2.2 Topics des Prises (`sem6000/plugs/<plug_uid>/...`)
 *(où `<plug_uid>` est dérivé de la MAC normalisée : `sem_plug_b0b1136b43f0`)*
@@ -48,8 +49,9 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 * `hardware_config` (`Retained`, *Desired*) :
   * `sync_ble_name` (`true`), `led_ring_enabled` (`true`/`false`), `overload_pmax_w` (`3680`),
   * `tariff_policy` : `reduced_period_enabled` (**`false` par défaut** — adapté à la réforme française à 2 créneaux HC non gérable par le registre mono-créneau du firmware SEM6000), `standard_eur_per_kwh` (**`0.10` par défaut** pour calcul mental immédiat `1 € = 10 kWh`), `reduced_eur_per_kwh` (`0.10`), `single_window_start` (`"22:00"`), `single_window_end` (`"06:00"`).
-* `hardware_config/current` (`Retained`, *Reported*, Jalon 2) : état relu sur la prise via `requestSettings()`.
-* `energy_mirror` (`Retained`, Jalon 2) : miroir inter-tours (`perpetual_wh`, `last_0400_wh`, `last_h23_wh`, `last_epoch`, compartiments `HOLD_DOMOTICZ`).
+* `hardware_config/current` (`Retained`, *Reported*) : état relu sur la prise via `requestSettings()` + statut `pin_locked_32` et purge des automatismes internes (`schedulers_clean`, `random_clean`, `timer_clean`).
+* `energy_mirror` (`Retained`) : miroir inter-tours complet (`perpetual_wh`, `last_0400_wh`, `last_h23_wh`, `last_epoch`) hydraté atomiquement en RAM + NVS dès que `last_epoch` est plus récent que la NVS locale.
+* `cmd/relay` (`"ON"` | `"OFF"`), `cmd/set_index_wh` (Non-retained, recalage administratif de l'index perpétuel).
 
 ### 2.3 Topics de Gouvernance
 * `sem6000/observed/radio_matrix` (`Retained`) : matrice consolidée multi-tours + scores d'affinité `/100`.
@@ -77,9 +79,9 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 
 ---
 
-## 4. Trajectoire de Réalisation en 4 Jalons
+## 4. État de Réalisation & Déploiement Production (`Console v0.2.5`)
 
-* **Jalon 1 (`webapp/ v0.1.0`) :** Démon Python `FastAPI` + `paho-mqtt` + `SQLite`, **Vue 1 (Matrice Sonar multi-tours temps réel, baptême & qualification `DISCOVERED / IGNORED`, pré-configuration matérielle LED/Tarif `0,10 €`)**, **Vue 4 (Flotte des Tours & Paramétrage complet MQTT + Double Wi-Fi)** et **Socle Politiques & Journal**.
-* **Jalon 2 (`SEMControlTower v0.3` + `webapp/ v0.2.0`) :** Exécution dynamique de `assigned_pool`, `hardware_config` et `energy_mirror` côté ESP32 + Handover atomique manuel depuis la Console Web + remontée Domoticz des prises gérées.
-* **Jalon 3 (`webapp/ v0.3.0`) :** Moteur complet de Recommandations explicables (`RECOMMEND_ONLY`) & Rollback en 1 clic.
-* **Jalon 4 (`webapp/ v0.4.0`) :** Modes `AUTO_EXECUTE` sous contrôle (Failover sur chute de Tour, rééquilibrage) + interface d'arbitrage énergétique `HOLD_DOMOTICZ` (`BKL-001`).
+* **Jalon 1 (`LIVRÉ`) :** Démon Python `FastAPI` + `paho-mqtt` + `SQLite`, Matrice Sonar multi-tours à tri stable (`Par Tour puis Nom` / `Par Nom`), baptême & qualification `DISCOVERED / IGNORED`, pré-configuration matérielle LED/Tarif `0,10 €`, Flotte des Tours & Paramétrage complet MQTT + Double Wi-Fi pilotable à distance avec repli de sécurité.
+* **Jalon 2 (`LIVRÉ`) :** Exécution dynamique de `assigned_pool`, `hardware_config`, verrouillage/libération automatique du **Code PIN binaire 32 bits** (`webapp/.env`, empreinte `#XXXX`) et hydratation atomique complète de `energy_mirror` (`SEMTowerMqttNode v0.2.5` / `ManagedSEM6000 v0.2.4`) + Handover atomique inter-tours + remontée Domoticz épurée (`Énergie + Puissance combinées`, `Relais`, et capteur consolidé `Réseau électrique SEM6000`).
+* **Jalon 3 (`LIVRÉ`) :** Moteur de Recommandations explicables (`RECOMMEND_ONLY`), approbation/rejet, épinglage et `Rollback` + **Dépôt et déploiement Firmware OTA HTTP** à manifeste `.rodata` déterministe (`@@SEM6000_FW_MANIFEST|...|END@@`) + Déploiement en service `systemd` (`sem6000-web`) sur le **Raspberry Pi 4** protégé par authentification HTTP Basic.
+* **Jalon 4 (`EN COURS`) :** Modes `AUTO_EXECUTE` opérationnels sous contrôle ; restant à spécifier/implémenter : arbitrage énergétique `HOLD_DOMOTICZ` (`BKL-001`) et stratégie de résorption sans rebond des baisses d'index face à `total_increasing` Domoticz (`BKL-012`).

@@ -1,6 +1,6 @@
 /**
  * @file SEMControlTower.h
- * @brief Couche 3 (v0.3.0) : Tour de contrôle locale gérant un pool dynamique (en SRAM statique) de prises Voltcraft SEM6000-FR.
+ * @brief Couche 3 (v0.3.1) : Tour de contrôle locale gérant un pool dynamique (en SRAM statique) de prises Voltcraft SEM6000-FR.
  *
  * Responsabilités principales :
  *   1. Scan Passif BLE Continu (écoute passive type sonar, 0 % TX sur les canaux 37/38/39 hors sessions GATT) :
@@ -25,9 +25,9 @@
  *   - Zéro allocation dynamique dans tick() ni dans le callback NimBLE sur Core 0.
  *   - Synchronisation Core 0 (NimBLE Host) <-> Core 1 (Application) par section critique portMUX_TYPE RAII en SRAM interne.
  *
- * @version 0.3.0
+ * @version 0.3.2
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
+ * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
  */
 
 #ifndef SEM_CONTROL_TOWER_H
@@ -40,15 +40,15 @@
 #include "ManagedSEM6000.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "SEMControlTower v0.3.0 requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000202,
-              "SEMControlTower v0.3.0 requiert ManagedSEM6000 >= v0.2.2");
+              "SEMControlTower v0.3.1 requiert SEM6000Device >= v0.4.1");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000204,
+              "SEMControlTower v0.3.2 requiert ManagedSEM6000 >= v0.2.4");
 
 #define SEM_CONTROL_TOWER_VERSION_MAJOR 0
 #define SEM_CONTROL_TOWER_VERSION_MINOR 3
-#define SEM_CONTROL_TOWER_VERSION_PATCH 0
-#define SEM_CONTROL_TOWER_VERSION_HEX   0x000300
-#define SEM_CONTROL_TOWER_VERSION_STR   "0.3.0"
+#define SEM_CONTROL_TOWER_VERSION_PATCH 2
+#define SEM_CONTROL_TOWER_VERSION_HEX   0x000302
+#define SEM_CONTROL_TOWER_VERSION_STR   "0.3.2"
 
 enum TowerOperatingMode : uint8_t {
     TOWER_MODE_NOMINAL = 0,        // En service : scrutation périodique active + scan passif BLE entre les sessions
@@ -162,12 +162,26 @@ public:
      *        en SRAM interne (placement new, zéro malloc/new sur le tas, synchronisation atomique Core 0/1).
      * @return Index du slot (0..MAX_MANAGED_PLUGS-1), ou -1 si le pool est plein / MAC invalide.
      */
-    int enrollDynamicPlug(const char* label, const char* macStr, uint32_t domoticzFloorWh = 0);
+    int enrollDynamicPlug(const char* label,
+                          const char* macStr,
+                          uint32_t domoticzFloorWh = 0,
+                          const ManagedEnergyMirrorState* initialMirror = nullptr);
 
     /**
-     * @brief Retire proprement à chaud une prise du pool géré (sauvegarde NVS finale + destruction placement).
+     * @brief Retire proprement à chaud une prise du pool géré.
+     * @param resetPinToDefaultFirst Si true (exclusion volontaire hors réseau SEM6000), ouvre une dernière
+     *        session BLE pour remettre le code PIN de la prise à sa valeur d'usine 0000 (app constructeur).
      */
-    bool unenrollManagedPlugByMac(const char* macStr);
+    bool unenrollManagedPlugByMac(const char* macStr,
+                                  bool resetPinToDefaultFirst = false,
+                                  bool* outPinResetOk = nullptr);
+
+    /**
+     * @brief Configure le PIN 32 bits du parc (et l'ancien PIN pour rotation transparente sur tout le pool).
+     */
+    void setParkPin32(uint32_t parkPin, uint32_t previousParkPin = (uint32_t)0x00000000UL);
+    uint32_t getParkPin32() const { return m_parkPin; }
+    uint32_t getPreviousParkPin32() const { return m_prevParkPin; }
 
     /**
      * @brief Recherche l'index d'un slot géré à partir de son adresse MAC (insensible à la casse).
@@ -318,6 +332,8 @@ private:
 
     uint32_t             m_pollPeriodMs;
     uint32_t             m_advSilenceThresholdMs;
+    uint32_t             m_parkPin;
+    uint32_t             m_prevParkPin;
     uint32_t             m_lastCacheCleanupMs;
     uint32_t             m_scanResumedAtMs;
     size_t               m_rrCursor;

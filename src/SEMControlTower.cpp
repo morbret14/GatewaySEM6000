@@ -1,14 +1,10 @@
 /**
  * @file SEMControlTower.cpp
- * @brief Implémentation de la Couche 3 SEMControlTower v0.3.0 :
- *        - Pool dynamique en SRAM statique (placement new, zéro malloc/new sur le tas, synchronisation Core 0/1).
- *        - Terminologie technique sobre et standardisée (Pool géré, Prises hors pool / non assignées,
- *          Scan passif BLE type sonar 0 % TX, Canal BLE et Sessions GATT).
- *        - Modes opératoires pilotables : Nominal, Pause GATT temporisée (TTL auto-expirant),
- *          Sommeil / Réserve dormante auto-réveillable (extinction BLE totale, autorisée uniquement si pool vide).
- * @version 0.3.0
+ * @brief Implémentation de la Couche 3 SEMControlTower v0.3.2 :
+ *        - Hydratation complète du miroir énergétique inter-tours (ManagedEnergyMirrorState) à l'enrôlement dynamique.
+ * @version 0.3.2
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
+ * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
  */
 
 #include "SEMControlTower.h"
@@ -51,6 +47,8 @@ SEMControlTower::SEMControlTower(uint32_t nominalPollPeriodMs, uint32_t advSilen
       m_modeChangePendingEvent(false),
       m_pollPeriodMs(nominalPollPeriodMs >= 5000UL ? nominalPollPeriodMs : 5000UL),
       m_advSilenceThresholdMs(advSilenceThresholdMs >= 2000UL ? advSilenceThresholdMs : 8000UL),
+      m_parkPin((uint32_t)0x00000000UL),
+      m_prevParkPin((uint32_t)0x00000000UL),
       m_lastCacheCleanupMs(0),
       m_scanResumedAtMs(0),
       m_rrCursor(0),
@@ -186,7 +184,10 @@ int SEMControlTower::registerManagedPlug(ManagedSEM6000* plug, uint32_t domoticz
     return (int)idx;
 }
 
-int SEMControlTower::enrollDynamicPlug(const char* label, const char* macStr, uint32_t domoticzFloorWh) {
+int SEMControlTower::enrollDynamicPlug(const char* label,
+                                       const char* macStr,
+                                       uint32_t domoticzFloorWh,
+                                       const ManagedEnergyMirrorState* initialMirror) {
     uint8_t lsb[6] = {0};
     if (!parseMacStringToLsb(macStr, lsb)) {
         return -1;
@@ -201,7 +202,9 @@ int SEMControlTower::enrollDynamicPlug(const char* label, const char* macStr, ui
         ManagedSEM6000* p = m_slots[existingIdx].plug;
         if (p) {
             p->setLabel(safeLabel);
-            if (domoticzFloorWh > 0) {
+            if (initialMirror && (initialMirror->lastCounterEpoch > 0 || initialMirror->perpetualWh > 0)) {
+                p->applyEnergyMirrorState(*initialMirror);
+            } else if (domoticzFloorWh > 0) {
                 p->applyFloorIndexWh(domoticzFloorWh);
             }
         }
@@ -228,10 +231,14 @@ int SEMControlTower::enrollDynamicPlug(const char* label, const char* macStr, ui
     ManagedSEM6000* plugPtr = new (m_ownedStorage[freeOwned]) ManagedSEM6000(
         safeLabel,
         normMac,
-        (uint32_t)0x00000000UL,
+        (uint32_t)m_parkPin,
         3600UL
     );
+    plugPtr->setTargetPins(m_parkPin, m_prevParkPin);
     plugPtr->begin(domoticzFloorWh);
+    if (initialMirror && (initialMirror->lastCounterEpoch > 0 || initialMirror->perpetualWh > 0)) {
+        plugPtr->applyEnergyMirrorState(*initialMirror);
+    }
     plugPtr->requestSanitizeAndConfigSync();
 
     uint32_t nowMs = millis();
@@ -281,10 +288,45 @@ int SEMControlTower::enrollDynamicPlug(const char* label, const char* macStr, ui
     return assignedIdx;
 }
 
-bool SEMControlTower::unenrollManagedPlugByMac(const char* macStr) {
+void SEMControlTower::setParkPin32(uint32_t parkPin, uint32_t previousParkPin) {
+    bool changed = (m_parkPin != parkPin) || (m_prevParkPin != previousParkPin);
+    m_parkPin     = parkPin;
+    m_prevParkPin = previousParkPin;
+    for (size_t i = 0; i < m_managedCount; i++) {
+        if (m_slots[i].plug) {
+            m_slots[i].plug->setTargetPins(m_parkPin, m_prevParkPin);
+        }
+    }
+    if (changed && m_managedCount > 0) {
+        requestImmediatePollAll();
+    }
+}
+
+bool SEMControlTower::unenrollManagedPlugByMac(const char* macStr,
+                                               bool resetPinToDefaultFirst,
+                                               bool* outPinResetOk) {
+    if (outPinResetOk) {
+        *outPinResetOk = false;
+    }
     uint8_t lsb[6] = {0};
     if (!parseMacStringToLsb(macStr, lsb)) {
         return false;
+    }
+
+    int preIdx = findManagedSlotByMac(macStr);
+    if (preIdx < 0) {
+        return false;
+    }
+
+    // Exclusion volontaire : remise à 0000 du code PIN sur le canal BLE AVANT retrait du slot
+    if (resetPinToDefaultFirst && m_slots[preIdx].plug && m_operatingMode != TOWER_MODE_STANDBY_SPARE) {
+        stopPassiveScan();
+        m_gattSessionCount++;
+        bool rstOk = m_slots[preIdx].plug->releasePinToFactoryDefault();
+        if (outPinResetOk) {
+            *outPinResetOk = rstOk;
+        }
+        startPassiveScan();
     }
 
     ManagedSEM6000* victimPlug = nullptr;

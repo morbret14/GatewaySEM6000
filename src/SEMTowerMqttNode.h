@@ -1,6 +1,6 @@
 /**
  * @file SEMTowerMqttNode.h
- * @brief Couche 3 Réseau (v0.2.0) : Nœud réseau autonome d'une SEMControlTower :
+ * @brief Couche 3 Réseau (v0.2.5) : Nœud réseau autonome d'une SEMControlTower :
  *          1. Génération automatique de l'UID technique immuable depuis la MAC matérielle (sem_tower_XXXXXX),
  *             utilisé comme nom d'affichage au bootstrap puis comme clé interne invariante (unique_id) après
  *             personnalisation du nom humain (friendly_name) via MQTT.
@@ -22,10 +22,10 @@
  *   - Zéro allocation dynamique dans tick(), notifyTowerEvent() ni dans le callback MQTT.
  *   - File circulaire protégée par portMUX_TYPE (RAII en SRAM interne) entre la tâche MQTT ESP-IDF et loop().
  *
- * @version 0.2.0
+ * @version 0.2.5
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.2 (MANAGED_SEM6000_VERSION_HEX >= 0x000202)
- * @requires SEMControlTower >= v0.3.0 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300)
+ * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
+ * @requires SEMControlTower >= v0.3.2 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302)
  */
 
 #ifndef SEM_TOWER_MQTT_NODE_H
@@ -37,11 +37,11 @@
 #include <esp_idf_version.h>
 #include "SEMControlTower.h"
 
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000300,
-              "SEMTowerMqttNode v0.2.0 requiert SEMControlTower >= v0.3.0");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302,
+              "SEMTowerMqttNode v0.2.5 requiert SEMControlTower >= v0.3.2");
 
-#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.0"
-#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000200
+#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.5"
+#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000205
 
 struct SEMTowerBootstrapSeed {
     const char* wifiPrimarySsid;
@@ -52,6 +52,7 @@ struct SEMTowerBootstrapSeed {
     const char* mqttPassword;
     const char* fallbackBrokerHost; // Optionnel ("" par défaut : découvert automatiquement via mDNS)
     uint16_t    fallbackBrokerPort; // 1883 par défaut
+    uint32_t    initialParkPin32;   // Optionnel (0x00000000 par défaut si non défini dans wifi_secrets.h)
 };
 
 class SEMTowerMqttNode {
@@ -103,6 +104,7 @@ public:
     const char* getBrokerHost() const { return m_brokerHost; }
     uint16_t    getBrokerPort() const { return m_brokerPort; }
     bool        hasSecondaryWifi() const { return m_wifiSsid2[0] != '\0'; }
+    static const char* getBinaryManifest();
 
 private:
     static const size_t   RX_QUEUE_CAPACITY           = 24;
@@ -120,22 +122,22 @@ private:
     };
 
     struct PlugNodeCache {
-        bool                   inUse;
-        bool                   currentlyAssigned;
-        bool                   discoveryPublished;
-        char                   plugUid[28];      // ex: "sem_plug_b0b1136b43f0"
-        char                   mac[18];          // ex: "b0:b1:13:6b:43:f0"
-        char                   friendlyName[40]; // ex: "Bureau"
-        uint32_t               mirrorFloorWh;
-        ManagedHardwareDesired desiredHw;
-        bool                   hasTelemetry;
-        bool                   lastRelayOn;
-        float                  lastPowerW;
-        uint8_t                lastVoltageV;
-        float                  lastCurrentA;
-        uint8_t                lastFreqHz;
-        uint32_t               lastPerpetualWh;
-        uint8_t                consecutiveFails;
+        bool                     inUse;
+        bool                     currentlyAssigned;
+        bool                     discoveryPublished;
+        char                     plugUid[28];      // ex: "sem_plug_b0b1136b43f0"
+        char                     mac[18];          // ex: "b0:b1:13:6b:43:f0"
+        char                     friendlyName[40]; // ex: "Bureau"
+        ManagedEnergyMirrorState mirror;
+        ManagedHardwareDesired   desiredHw;
+        bool                     hasTelemetry;
+        bool                     lastRelayOn;
+        float                    lastPowerW;
+        uint8_t                  lastVoltageV;
+        float                    lastCurrentA;
+        uint8_t                  lastFreqHz;
+        uint32_t                 lastPerpetualWh;
+        uint8_t                  consecutiveFails;
     };
 
     SEMControlTower&         m_tower;
@@ -168,6 +170,9 @@ private:
     char     m_topicAssignedPoolSub[72];
     char     m_topicActivePoolPub[72];
     char     m_topicCmdWifiSub[64];
+    char     m_topicCmdPinSub[64];
+    char     m_topicCmdOtaSub[64];
+    char     m_topicOtaStatusPub[64];
     char     m_topicCmdModeSub[64];
     char     m_topicCmdPollSecSub[64];
     char     m_topicStateWifiRssiPub[64];
@@ -175,10 +180,18 @@ private:
 
     // État dynamique
     bool          m_nvsPreloaded;
+    bool          m_preferSecondaryWifi;
     volatile bool m_mqttConnected;
     volatile bool m_onConnectBootstrapPending;
     bool          m_pendingReboot;
     uint32_t      m_pendingRebootAtMs;
+    bool          m_pendingWifiReconnect;
+    uint32_t      m_pendingWifiReconnectAtMs;
+    bool          m_pendingOta;
+    uint32_t      m_pendingOtaAtMs;
+    char          m_otaUrl[192];
+    char          m_otaExpectedMd5[33];
+    uint32_t      m_otaExpectedSize;
     uint32_t      m_lastTelemetryPubMs;
     uint32_t      m_lastWifiCheckMs;
 
@@ -206,6 +219,10 @@ private:
 
     void handleModeCommand(const char* modeStr);
     void handlePollSecCommand(const char* secStr);
+    void handlePinCommand(const char* jsonStr);
+    void handleOtaCommand(const char* jsonStr);
+    void publishOtaStatus(const char* state, int progressPct, const char* message);
+    void executeHttpOtaUpdate();
     void handleJsonConfigUpdate(const char* jsonStr, bool allowWifiSecrets, bool ignoreOperatingMode = false);
 
     // Gestion dynamique du pool de prises gérées & Domoticz Auto-Discovery des prises
@@ -217,6 +234,7 @@ private:
     void handlePlugHardwareConfig(const char* plugUid, const char* jsonStr);
     void handlePlugEnergyMirror(const char* plugUid, const char* jsonStr);
     void handlePlugRelayCommand(const char* plugUid, const char* payload);
+    void handlePlugSetIndexCommand(const char* plugUid, const char* jsonStr);
 
     void publishAutoDiscoveryConfigs();
     void publishEffectiveConfigSnapshot();
@@ -231,6 +249,8 @@ private:
     static bool normalizeMacLower(const char* rawMac, char outMac[18]);
     static bool macToPlugUid(const char* macStr, char outUid[28]);
     static bool plugUidToMac(const char* plugUid, char outMac[18]);
+    static bool parsePinHex32(const char* hexStr, uint32_t& outPin);
+    static void computePinFingerprintTag(uint32_t pin, char outTag[16]);
 
     static const char* operatingModeToDomoticzOption(TowerOperatingMode mode);
     static void mqttEventHandlerStatic(void* handlerArgs, esp_event_base_t base, int32_t eventId, void* eventData);

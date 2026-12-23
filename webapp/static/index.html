@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.5" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-icon">🗼</span>
       <div>
-        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.0</span></h1>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.5</span></h1>
         <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
       </div>
     </div>
@@ -68,6 +68,10 @@
             <button class="chip" data-filter="DISCOVERED">🔵 Découvertes</button>
             <button class="chip" data-filter="IGNORED">⚪ Hors périmètre</button>
           </div>
+          <select id="plugSortSelect" class="sort-select" title="Ordre d'affichage stable (insensible aux variations dBm)">
+            <option value="TOWER_NAME">Tri : Par Tour puis Nom (A → Z)</option>
+            <option value="NAME_AZ">Tri : Par Nom de prise (A → Z)</option>
+          </select>
           <button id="btnSeedNames" class="btn btn-secondary" title="Associe les noms du fichier docs/SEM6000 - adresses MAC de mes equipements.txt aux prises non baptisées">
             ✨ Pré-remplir noms connus
           </button>
@@ -92,6 +96,19 @@
           </p>
         </div>
       </div>
+      <div class="card" style="margin-bottom:16px;">
+        <h3>🚀 Dépôt Firmware Sans Fil (OTA HTTP — Double Partition <code>app0</code> / <code>app1</code>)</h3>
+        <p class="muted">
+          Chargez un firmware compilé (<code>.bin</code>) puis lancez la mise à jour sans fil directement depuis la carte de chaque Tour équipée en <code>v0.2.3+</code> (vérification MD5 + rollback automatique en cas d'échec).
+        </p>
+        <div id="otaRepoStatusBox" class="op-group-box" style="margin:10px 0;"></div>
+        <div class="mode-btn-bar" style="margin-bottom:0;">
+          <button type="button" id="btnStageLocalBuild" class="btn btn-primary btn-sm hidden">⚡ Charger le dernier build PlatformIO local</button>
+          <button type="button" id="btnPickOtaFile" class="btn btn-primary btn-sm">📂 Importer un fichier .bin depuis ce poste…</button>
+          <input type="file" id="otaFileInput" accept=".bin" class="hidden" />
+        </div>
+      </div>
+
       <div id="towersGrid" class="towers-grid"></div>
     </section>
 
@@ -110,6 +127,28 @@
 
     <!-- ONGLET 4 : POLITIQUES D'AUTONOMIE & JOURNAL D'AUDIT RÉVERSIBLE -->
     <section id="tab-policies" class="tab-panel">
+      <div class="card" style="margin-bottom:16px;">
+        <h3>🔐 Sécurité BLE — Code PIN Binaire 32 bits du Parc (<code>0..F</code>)</h3>
+        <p class="muted">
+          Secret unique partagé par toutes les prises <strong>Gérées</strong>. Stocké hors Git dans <code>webapp/.env</code> (<code>chmod 600</code>) et en NVS sur chaque Tour ESP32-S3 via un message MQTT <strong>non-retained</strong> (0 secret conservé sur Mosquitto). Toute prise <strong>exclue volontairement</strong> du parc est automatiquement ramenée à <code>0000</code> pour redevenir pilotable par l'application mobile constructeur.
+        </p>
+        <div id="securityPinStatusBox" class="op-group-box" style="margin:10px 0;"></div>
+        <form id="parkPinForm" class="pin-form-bar">
+          <div class="pin-field-group">
+            <label for="parkPinInput" class="single-line-label">Nouveau Code PIN 32 bits (sur exactement 8 caractères hexadécimaux : 0 à 9 et A à F)</label>
+            <div class="pin-input-row">
+              <input type="password" id="parkPinInput" maxlength="8" pattern="[0-9A-Fa-f]{8}" placeholder="ex: A7F39C12" class="mono" autocomplete="new-password" required />
+              <button type="button" id="btnTogglePinEye" class="btn btn-secondary btn-sm" title="Afficher / masquer la saisie">👁️</button>
+              <button type="button" id="btnGenRandomPin" class="btn btn-secondary btn-sm" title="Générer un PIN 32 bits aléatoire contenant au moins une lettre A..F (cadenas rouge app mobile)">🎲 Générer 8 hex</button>
+            </div>
+          </div>
+          <div class="pin-actions-row">
+            <button type="submit" class="btn btn-primary">🔐 Appliquer au Parc &amp; aux Tours</button>
+            <button type="button" id="btnResetParkPinDefault" class="btn btn-warning">🔓 Remettre tout le parc à 0000</button>
+          </div>
+        </form>
+      </div>
+
       <div class="two-cols">
         <div class="card">
           <h3>2. Politiques de Gouvernance (<code>sem6000/policies/global</code>)</h3>
@@ -117,29 +156,29 @@
           <form id="policyForm" class="form-grid">
             <fieldset>
               <legend>Règles Radio BLE &amp; Anti-Oscillation</legend>
-              <label>Plancher minimal d'éligibilité GATT (dBm)
+              <label>Seuil minimal GATT (dBm)
                 <input type="number" id="polMinRssi" min="-105" max="-50" step="1" required />
               </label>
-              <label>Seuil de réception confortable (dBm)
+              <label>Réception confortable (dBm)
                 <input type="number" id="polGoodRssi" min="-100" max="-45" step="1" required />
               </label>
-              <label>Gain minimal d'hystérésis pour transfert (dB)
+              <label>Hystérésis de transfert (dB)
                 <input type="number" id="polGainDb" min="2" max="30" step="1" required />
               </label>
-              <label>Fenêtre d'observation stabilité (minutes)
+              <label>Fenêtre de stabilité (min)
                 <input type="number" id="polWindowMin" min="5" max="180" step="5" required />
               </label>
             </fieldset>
 
             <fieldset>
               <legend>Capacité &amp; Cycle de Vie</legend>
-              <label>Nombre maximal de prises gérées par Tour
+              <label>Prises gérées max. par Tour
                 <input type="number" id="polMaxPlugs" min="1" max="12" step="1" required />
               </label>
-              <label>Délai avant reprise sur panne Tour LWT (secondes)
+              <label title="Délai après perte de connexion MQTT d'une Tour avant proposition de reprise">Délai avant secours Tour HS (s)
                 <input type="number" id="polFailoverSec" min="30" max="3600" step="15" required />
               </label>
-              <label>Inactivité avant proposition d'abandon (jours)
+              <label>Inactivité avant abandon (jours)
                 <input type="number" id="polAbandonDays" min="1" max="90" step="1" required />
               </label>
             </fieldset>
@@ -153,7 +192,7 @@
                     <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
                   </select>
                 </label>
-                <label>Transfert vers une Tour offrant un meilleur RSSI
+                <label>Transfert vers meilleur signal RSSI
                   <select id="modeBetterRssi">
                     <option value="DISABLED">Désactivé</option>
                     <option value="MANUAL_ONLY">Manuel uniquement</option>
@@ -168,21 +207,21 @@
                     <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
                   </select>
                 </label>
-                <label>Bascule secours sur chute d'une Tour (Failover LWT)
+                <label title="Bascule vers une autre Tour si la Tour porteuse perd sa connexion au broker MQTT">Secours sur panne d'une Tour
                   <select id="modeFailover">
                     <option value="DISABLED">Désactivé</option>
                     <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
                     <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
                   </select>
                 </label>
-                <label>Retour nominal après rétablissement d'une Tour
+                <label>Retour après reprise d'une Tour
                   <select id="modeFailback">
                     <option value="MANUAL_ONLY">Manuel uniquement</option>
                     <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
                     <option value="AUTO_EXECUTE">Exécution automatique tracée</option>
                   </select>
                 </label>
-                <label>Prise inactive prolongée (abandon)
+                <label>Abandon d'une prise inactive
                   <select id="modeAbandon">
                     <option value="DISABLED">Désactivé</option>
                     <option value="RECOMMEND_ONLY">Recommander à l'humain</option>
@@ -331,6 +370,25 @@
             </label>
           </div>
 
+          <details id="mpRecalibDrawer" class="wifi-drawer">
+            <summary>🎯 Maintenance Compteur — Recaler l'Index Perpétuel (kWh / Wh sur toutes les Tours)</summary>
+            <div style="margin-top:10px;">
+              <div class="info-callout">
+                🛠️ <strong>Correction chirurgicale multi-tours :</strong> Force le nouvel index en NVS sur la Tour porteuse, purge les anciens plafonds NVS sur toutes les autres Tours en ligne, et met à jour <code>energy_mirror</code> + Domoticz.
+                <br />💡 <em>Dans Domoticz : faites <code>Maj + Clic</code> sur la barre aberrante du graphique Énergie pour supprimer un pic journalier avant ou après ce recalage.</em>
+              </div>
+              <div class="form-row-2">
+                <label>Nouvel index perpétuel (kWh, précision 0.001 = 1 Wh)
+                  <input type="number" id="mpRecalibKwh" min="0" max="999999" step="0.001" class="mono" />
+                </label>
+                <label>Motif du recalage (Journal d'Audit)
+                  <input type="text" id="mpRecalibReason" maxlength="120" placeholder="ex: Correction saut aller-retour inter-tours" />
+                </label>
+              </div>
+              <button type="button" id="btnApplyRecalibIndex" class="btn btn-warning btn-sm">🎯 Forcer ce nouvel index sur toutes les Tours</button>
+            </div>
+          </details>
+
           <div class="modal-actions">
             <button type="button" id="btnCancelModal" class="btn btn-secondary">Fermer</button>
             <button type="submit" class="btn btn-primary">💾 Enregistrer Fiche &amp; Décision sur MQTT</button>
@@ -341,6 +399,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=0.2.0"></script>
+  <script src="/static/app.js?v=0.2.5"></script>
 </body>
 </html>

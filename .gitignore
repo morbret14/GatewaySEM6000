@@ -8,5 +8,6 @@ webapp/.venv/
 webapp/__pycache__/
 webapp/**/__pycache__/
 webapp/.env
+webapp/ota_staging/
 webapp/*.db
 webapp/*.db-*

@@ -1,10 +1,7 @@
 /**
  * @file ManagedSEM6000.cpp
- * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.2 (Architecture Simplifiée, Monotone & Hygiène Matérielle).
- *        - v0.2.2 : Passe de Remise au Carré sans allocation dynamique (destruction Schedulers internes 0x1400/0x1300,
- *                   Random=OFF 0x1600/0x1500, Timer=STOP 0x0900/0x0800) + alignement hardware_config (LED Ring, Pmax,
- *                   HC=OFF, Tarif=0.10 €/kWh) à l'enrôlement, au retour de silence et sur mise à jour de consigne.
- * @version 0.2.2
+ * @brief Implémentation de la Couche 2 ManagedSEM6000 v0.2.4 (Hydratation complète energy_mirror inter-tours, verrou NTP & recalage d'index).
+ * @version 0.2.4
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
@@ -17,9 +14,12 @@ ManagedSEM6000::ManagedSEM6000(const char* label,
                                uint32_t pin,
                                uint32_t absenceThresholdSec)
     : m_pin(pin),
+      m_prevPin((uint32_t)0x00000000UL),
+      m_pinLocked32(false),
       m_absenceThresholdSec(absenceThresholdSec >= 300UL ? absenceThresholdSec : 3600UL),
       m_device(macAddress, pin),
       m_nvsInitialized(false),
+      m_forcedSeedPending(false),
       m_hasHourlySnap(false),
       m_needsDecision(false),
       m_perpetualIndexWh(0),
@@ -60,18 +60,24 @@ ManagedSEM6000::~ManagedSEM6000() {
     m_device.disconnect();
 }
 
-void ManagedSEM6000::buildNvsNamespaceFromMac(const char* mac) {
+void ManagedSEM6000::formatNvsNamespaceForMac(const char* mac, char outNs[16]) {
     char hexOnly[13];
     size_t idx = 0;
-    for (size_t i = 0; mac[i] != '\0' && idx < 12; i++) {
-        char c = mac[i];
-        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-            hexOnly[idx++] = (c >= 'A' && c <= 'F') ? (char)(c + 32) : c;
+    if (mac) {
+        for (size_t i = 0; mac[i] != '\0' && idx < 12; i++) {
+            char c = mac[i];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                hexOnly[idx++] = (c >= 'A' && c <= 'F') ? (char)(c + 32) : c;
+            }
         }
     }
     hexOnly[idx] = '\0';
     const char* suffix = (idx >= 6) ? (hexOnly + idx - 6) : hexOnly;
-    snprintf(m_nvsNamespace, sizeof(m_nvsNamespace), "sem_%.6s", suffix);
+    snprintf(outNs, 16, "sem_%.6s", suffix);
+}
+
+void ManagedSEM6000::buildNvsNamespaceFromMac(const char* mac) {
+    formatNvsNamespaceForMac(mac, m_nvsNamespace);
 }
 
 bool ManagedSEM6000::begin(uint32_t domoticzFloorWh) {
@@ -134,6 +140,8 @@ bool ManagedSEM6000::saveToNvs(bool forceNow) {
     prefs.putBool("anomaly", m_needsDecision);
     if (m_hasHourlySnap) {
         prefs.putBytes("h_snap", m_lastHourlyWh, sizeof(m_lastHourlyWh));
+    } else if (prefs.isKey("h_snap")) {
+        prefs.remove("h_snap");
     }
     prefs.end();
 
@@ -305,11 +313,85 @@ int ManagedSEM6000::detectHw2ShiftSteps(const uint16_t currentHourly[24]) const 
     return 0;
 }
 
+bool ManagedSEM6000::authenticateAndEnforceTargetPin(bool& outPinChanged) {
+    outPinChanged = false;
+
+    // 1. Chemin nominal (1 seule trame 0x1700) : essai du PIN cible du parc
+    if (m_device.authenticate32((uint32_t)m_pin) == SEM_OK) {
+        m_pinLocked32 = (m_pin != (uint32_t)0x00000000UL);
+        return true;
+    }
+
+    // 2. Repli sur l'ancien PIN du parc (rotation transparente à chaud du secret de parc)
+    if (m_prevPin != m_pin) {
+        if (m_device.authenticate32((uint32_t)m_prevPin) == SEM_OK) {
+            if (m_pin == (uint32_t)0x00000000UL) {
+                if (m_device.resetPinToDefault() == SEM_OK) {
+                    m_pinLocked32 = false;
+                    outPinChanged = true;
+                }
+            } else {
+                if (m_device.changePin32((uint32_t)m_prevPin, (uint32_t)m_pin) == SEM_OK) {
+                    m_pinLocked32 = true;
+                    outPinChanged = true;
+                }
+            }
+            return true;
+        }
+    }
+
+    // 3. Repli sur le PIN d'usine 0000 (enrôlement initial d'une prise neuve -> verrouillage automatique PIN 32 bits)
+    if (m_pin != (uint32_t)0x00000000UL && m_prevPin != (uint32_t)0x00000000UL) {
+        if (m_device.authenticate32((uint32_t)0x00000000UL) == SEM_OK) {
+            if (m_device.changePin32((uint32_t)0x00000000UL, (uint32_t)m_pin) == SEM_OK) {
+                m_pinLocked32 = true;
+                outPinChanged = true;
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void ManagedSEM6000::setTargetPins(uint32_t targetPin, uint32_t previousPin) {
+    if (m_pin != targetPin || m_prevPin != previousPin) {
+        m_pin             = targetPin;
+        m_prevPin         = previousPin;
+        m_sanitizePending = true;
+    }
+}
+
+bool ManagedSEM6000::releasePinToFactoryDefault() {
+    bool released = false;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        if (m_device.connect(4500)) {
+            if (m_device.authenticate32((uint32_t)0x00000000UL) == SEM_OK) {
+                // Déjà au code PIN d'usine 0000
+                m_pinLocked32 = false;
+                released      = true;
+            } else if ((m_pin != (uint32_t)0x00000000UL && m_device.authenticate32((uint32_t)m_pin) == SEM_OK) ||
+                       (m_prevPin != (uint32_t)0x00000000UL && m_prevPin != m_pin &&
+                        m_device.authenticate32((uint32_t)m_prevPin) == SEM_OK)) {
+                if (m_device.resetPinToDefault() == SEM_OK) {
+                    m_pinLocked32 = false;
+                    released      = true;
+                }
+            }
+            m_device.disconnect();
+            break;
+        }
+        delay(200);
+    }
+    return released;
+}
+
 bool ManagedSEM6000::setRelayStateImmediate(bool turnOn) {
     bool ok = false;
     for (int attempt = 1; attempt <= 2; attempt++) {
         if (m_device.connect(5000)) {
-            if (m_device.authenticate32(m_pin) == SEM_OK) {
+            bool dummyPinChanged = false;
+            if (authenticateAndEnforceTargetPin(dummyPinChanged)) {
                 if (m_device.setRelayState(turnOn) == SEM_OK) {
                     ok = true;
                 }
@@ -335,6 +417,55 @@ void ManagedSEM6000::applyFloorIndexWh(uint32_t floorWh) {
             saveToNvs(true);
         }
     }
+}
+
+void ManagedSEM6000::applyEnergyMirrorState(const ManagedEnergyMirrorState& mirror) {
+    if (mirror.lastCounterEpoch > 0 && (!m_nvsInitialized || mirror.lastCounterEpoch > m_lastCounterEpoch)) {
+        // Une autre Tour a géré cette prise plus récemment que notre NVS locale (ou notre NVS était vierge) :
+        // on adopte intégralement son point de continuité pour éviter toute fausse reconstitution post-absence !
+        m_perpetualIndexWh = mirror.perpetualWh;
+        m_lastTotalKwh0400 = mirror.lastTotalKwh0400;
+        m_lastH23          = mirror.lastH23Wh;
+        m_lastCounterEpoch = mirror.lastCounterEpoch;
+        m_hasHourlySnap    = false;
+        m_forcedSeedPending = false;
+        memset(m_lastHourlyWh, 0, sizeof(m_lastHourlyWh));
+        m_nvsInitialized   = true;
+        saveToNvs(true);
+    } else if (mirror.lastCounterEpoch == 0 && mirror.perpetualWh > m_perpetualIndexWh) {
+        applyFloorIndexWh(mirror.perpetualWh);
+    } else if (mirror.lastCounterEpoch == m_lastCounterEpoch && mirror.perpetualWh > m_perpetualIndexWh) {
+        applyFloorIndexWh(mirror.perpetualWh);
+    }
+}
+
+void ManagedSEM6000::forceSetPerpetualIndexWh(uint32_t newIndexWh, uint32_t nowEpoch) {
+    m_perpetualIndexWh = newIndexWh;
+    if (m_nvsInitialized) {
+        if (nowEpoch >= 1735689600UL && nowEpoch > m_lastCounterEpoch) {
+            m_lastCounterEpoch = nowEpoch;
+        }
+        saveToNvs(true);
+    } else {
+        m_forcedSeedPending = true;
+    }
+}
+
+bool ManagedSEM6000::rewriteSavedPerpetualWhInNvs(const char* macAddress, uint32_t newIndexWh) {
+    if (!macAddress || macAddress[0] == '\0') return false;
+    char ns[16] = {0};
+    formatNvsNamespaceForMac(macAddress, ns);
+    Preferences prefs;
+    if (!prefs.begin(ns, false)) {
+        return false;
+    }
+    bool updated = false;
+    if (prefs.getBool("init", false)) {
+        prefs.putULong("perp_wh", newIndexWh);
+        updated = true;
+    }
+    prefs.end();
+    return updated;
 }
 
 void ManagedSEM6000::setDesiredHardwareConfig(const ManagedHardwareDesired& desired) {
@@ -487,6 +618,12 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     memset(&outReport, 0, sizeof(outReport));
     m_totalPollCount++;
 
+    // Garde-fou critique : refuser toute session GATT si l'horloge NTP de l'ESP32 n'est pas encore valide (>= 2025),
+    // afin de ne jamais envoyer setDateTime(1970) à une prise ni corrompre m_lastCounterEpoch.
+    if ((espTime.tm_year + 1900) < 2025) {
+        return false;
+    }
+
     if (domoticzFloorWh > m_perpetualIndexWh) {
         m_perpetualIndexWh = domoticzFloorWh;
     }
@@ -524,9 +661,13 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     m_isHw3 = m_device.isHardwareV3();
     outReport.isHw3 = m_isHw3;
 
-    if (m_device.authenticate32(m_pin) != SEM_OK) {
+    bool pinChangedNow = false;
+    if (!authenticateAndEnforceTargetPin(pinChangedNow)) {
         m_device.disconnect();
         return false;
+    }
+    if (pinChangedNow) {
+        m_sanitizePending = true; // Forcer la remontée immédiate de hardware_config/current après migration PIN
     }
 
     // Lecture rapide 0x0400 avant Sync pour connaître l'état actuel du relais (nécessaire si Sonde Zone Grise)
@@ -633,13 +774,19 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
 
     if (m_sanitizePending || !m_settingsCached) {
         executeSanitizeAndHardwareSync(freshEsp, outReport.sanitize);
+        outReport.sanitize.pinLocked32         = m_pinLocked32;
+        outReport.sanitize.pinChangedThisCycle = pinChangedNow;
+        m_lastSanitize.pinLocked32             = m_pinLocked32;
+        m_lastSanitize.pinChangedThisCycle     = false;
     } else {
-        outReport.sanitize                   = m_lastSanitize;
-        outReport.sanitize.executedThisCycle = false;
-        outReport.sanitize.settingsModified  = false;
-        outReport.sanitize.schedulersPurged  = 0;
-        outReport.sanitize.randomWasDisabled = false;
-        outReport.sanitize.timerWasStopped   = false;
+        outReport.sanitize                     = m_lastSanitize;
+        outReport.sanitize.pinLocked32         = m_pinLocked32;
+        outReport.sanitize.pinChangedThisCycle = pinChangedNow;
+        outReport.sanitize.executedThisCycle   = false;
+        outReport.sanitize.settingsModified    = false;
+        outReport.sanitize.schedulersPurged    = 0;
+        outReport.sanitize.randomWasDisabled   = false;
+        outReport.sanitize.timerWasStopped     = false;
     }
     outReport.maxPowerWatts = m_cachedMaxPowerW;
 
@@ -701,12 +848,14 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     bool forceSave  = false;
 
     if (!m_nvsInitialized) {
-        // 1er démarrage (ou reprise après resetNvsBaseline) : ancrage sur max(plancher Domoticz/initial, compteur prise)
-        uint32_t seedWh = outReport.rawPlugApparentWh;
-        if (m_perpetualIndexWh > seedWh) {
+        // 1er démarrage (ou reprise après resetNvsBaseline) : si un recalage admin forcé est en attente, on respecte
+        // strictement m_perpetualIndexWh ; sinon on s'ancre sur max(plancher initial, compteur apparent de la prise).
+        uint32_t seedWh = m_forcedSeedPending ? m_perpetualIndexWh : outReport.rawPlugApparentWh;
+        if (!m_forcedSeedPending && m_perpetualIndexWh > seedWh) {
             seedWh = m_perpetualIndexWh;
         }
-        m_perpetualIndexWh = seedWh;
+        m_forcedSeedPending = false;
+        m_perpetualIndexWh  = seedWh;
         m_lastTotalKwh0400 = m_isHw3 ? tel.totalKwhWh : 0;
         m_lastH23          = h23;
         m_lastCounterEpoch = nowEpoch;
@@ -816,6 +965,14 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
         // RÉGIME B1 NOMINAL — HARDWARE 2.0 (piloté à 100 % par les données 0x0A00, ZÉRO horloge ESP32 !)
         // -------------------------------------------------------------------------------------------------------------
         int shiftSteps = detectHw2ShiftSteps(hourlyWh);
+        if (shiftSteps == 0 && !m_hasHourlySnap && m_lastCounterEpoch > 0 && nowEpoch >= m_lastCounterEpoch) {
+            // Cas d'un transfert inter-tours survenu juste à cheval sur une bascule d'heure pile (sans h_snap local)
+            uint32_t prevH = m_lastCounterEpoch / 3600UL;
+            uint32_t currH = nowEpoch / 3600UL;
+            if (currH == (prevH + 1UL) && h22 >= m_lastH23) {
+                shiftSteps = 1;
+            }
+        }
 
         if (shiftSteps == 1) {
             int32_t remainderClosedHour = (int32_t)h22 - (int32_t)m_lastH23;

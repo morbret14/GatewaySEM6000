@@ -22,7 +22,7 @@
  *   - Zéro usage de la classe Arduino String (buffers fixes char[] exclusivement).
  *   - Zéro allocation dynamique dans pollCycle().
  *
- * @version 0.2.2
+ * @version 0.2.4
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
@@ -35,13 +35,13 @@
 #include "SEM6000Device.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "ManagedSEM6000 v0.2.2 requiert SEM6000Device >= v0.4.1");
+              "ManagedSEM6000 v0.2.4 requiert SEM6000Device >= v0.4.1");
 
 #define MANAGED_SEM6000_VERSION_MAJOR 0
 #define MANAGED_SEM6000_VERSION_MINOR 2
-#define MANAGED_SEM6000_VERSION_PATCH 2
-#define MANAGED_SEM6000_VERSION_HEX   0x000202
-#define MANAGED_SEM6000_VERSION_STR   "0.2.2"
+#define MANAGED_SEM6000_VERSION_PATCH 4
+#define MANAGED_SEM6000_VERSION_HEX   0x000204
+#define MANAGED_SEM6000_VERSION_STR   "0.2.4"
 
 enum ManagedLoadState : uint8_t {
     LOAD_NOMINAL = 0,
@@ -88,11 +88,20 @@ struct ManagedSanitizeReport {
     bool     randomClean;           // true si mode Random confirmé INACTIF
     bool     timerWasStopped;       // true si un Timer interne actif a été stoppé ce cycle
     bool     timerClean;            // true si Timer interne confirmé INACTIF
+    bool     pinLocked32;           // true si la prise est verrouillée avec un PIN 32 bits != 0x00000000
+    bool     pinChangedThisCycle;   // true si le PIN de la prise a été migré / tourné durant ce cycle
     bool     reportedLedEnabled;    // État réel relu dans 0x1000 (ledStatus != 0)
     uint16_t reportedMaxPowerW;     // Seuil Pmax réel relu dans 0x1000
     bool     reportedReducedMode;   // Mode HC interne relu dans 0x1000
     uint8_t  reportedStdPriceCents; // Tarif normal relu dans 0x1000 (centimes/kWh)
     uint8_t  reportedRedPriceCents; // Tarif réduit relu dans 0x1000 (centimes/kWh)
+};
+
+struct ManagedEnergyMirrorState {
+    uint32_t perpetualWh;
+    uint32_t lastTotalKwh0400;
+    uint16_t lastH23Wh;
+    uint32_t lastCounterEpoch;
 };
 
 struct ManagedPollReport {
@@ -197,15 +206,48 @@ public:
     void setLabel(const char* newLabel);
 
     /**
-     * @brief Garantit que l'Index Perpétuel est au moins égal au plancher fourni (ex. energy_mirror MQTT).
+     * @brief Garantit que l'Index Perpétuel est au moins égal au plancher fourni (ex. plancher Domoticz).
      */
     void applyFloorIndexWh(uint32_t floorWh);
+
+    /**
+     * @brief Hydrate l'état complet depuis le miroir MQTT inter-tours (energy_mirror).
+     *        Si le miroir est plus récent que la NVS locale (lastCounterEpoch supérieur), remplace également
+     *        lastCounterEpoch / lastH23 / lastTotalKwh0400 et invalide l'ancien snapshot 24h périmé,
+     *        évitant toute fausse reconstitution post-absence lors d'un aller-retour entre Tours.
+     */
+    void applyEnergyMirrorState(const ManagedEnergyMirrorState& mirror);
+
+    /**
+     * @brief Recale explicitement l'Index Perpétuel (en Wh, à la hausse comme à la baisse) sur ordre administrateur
+     *        sans altérer la référence matérielle courante (lastH23 / lastTotalKwh0400).
+     */
+    void forceSetPerpetualIndexWh(uint32_t newIndexWh, uint32_t nowEpoch = 0);
+
+    /**
+     * @brief Met à jour en NVS la clé perp_wh d'une prise non actuellement instanciée sur cette Tour
+     *        (purge des anciens plafonds NVS sur les Tours non porteuses lors d'un recalage admin).
+     */
+    static bool rewriteSavedPerpetualWhInNvs(const char* macAddress, uint32_t newIndexWh);
 
     /**
      * @brief Définit la configuration matérielle désirée (LED Ring, Pmax, Tarif 0.10 €/kWh, HC=OFF)
      *        et arme une passe de vérification/synchronisation au prochain cycle GATT.
      */
     void setDesiredHardwareConfig(const ManagedHardwareDesired& desired);
+
+    /**
+     * @brief Met à jour le PIN 32 bits cible du parc (et l'ancien PIN pour rotation transparente à chaud).
+     */
+    void setTargetPins(uint32_t targetPin, uint32_t previousPin = (uint32_t)0x00000000UL);
+    uint32_t getTargetPin() const { return m_pin; }
+    bool isPinLocked32() const { return m_pinLocked32; }
+
+    /**
+     * @brief Remet le code PIN matériel de la prise à sa valeur d'usine 0000 (0x00000000)
+     *        lors d'une exclusion volontaire du parc (retour à l'application constructeur).
+     */
+    bool releasePinToFactoryDefault();
 
     /**
      * @brief Arme explicitement une passe complète d'hygiène (destruction Schedulers, Random=OFF, Timer=STOP)
@@ -238,6 +280,8 @@ private:
     char          m_mac[18];
     char          m_nvsNamespace[16];
     uint32_t      m_pin;
+    uint32_t      m_prevPin;
+    bool          m_pinLocked32;
     uint32_t      m_absenceThresholdSec;
 
     // Composition forte Couche 1
@@ -245,6 +289,7 @@ private:
 
     // État persistant NVS
     bool          m_nvsInitialized;
+    bool          m_forcedSeedPending;
     bool          m_hasHourlySnap;
     bool          m_needsDecision;
     uint32_t      m_perpetualIndexWh;
@@ -266,7 +311,9 @@ private:
     ManagedHardwareDesired m_desiredHw;
     ManagedSanitizeReport  m_lastSanitize;
 
+    static void formatNvsNamespaceForMac(const char* mac, char outNs[16]);
     void buildNvsNamespaceFromMac(const char* mac);
+    bool authenticateAndEnforceTargetPin(bool& outPinChanged);
     void executeSanitizeAndHardwareSync(const struct tm& freshEsp, ManagedSanitizeReport& outSan);
     bool verifyPlugReadyPastBascule(const struct tm& espTm,
                                     bool currentRelayOn,
