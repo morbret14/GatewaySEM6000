@@ -11,9 +11,9 @@
  *          - Scan Passif BLE continu (0 % TX) remontant dans Domoticz les prises SEM6000 détectées à portée.
  *
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
- * @requires SEMControlTower >= v0.3.2 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302)
- * @requires SEMTowerMqttNode >= v0.2.5 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000205)
+ * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
+ * @requires SEMControlTower >= v0.3.3 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303)
+ * @requires SEMTowerMqttNode >= v0.2.7 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000207)
  */
 
 #include <Arduino.h>
@@ -28,12 +28,15 @@
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
               "exp_27_first_tower_domoticz.cpp requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000204,
-              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.4");
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302,
-              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.2");
-static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000205,
-              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.5");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000205,
+              "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.5");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303,
+              "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.3");
+static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000207,
+              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.7");
+
+// Dimensionnement généreux de la pile FreeRTOS de loopTask (16 Ko au lieu des 8 Ko par défaut Arduino-ESP32)
+SET_LOOP_TASK_STACK_SIZE(16384);
 
 #ifndef SEM_PARK_PIN_HEX
 #define SEM_PARK_PIN_HEX 0x00000000UL
@@ -155,7 +158,7 @@ static void printTowerDiagnostics() {
         }
     }
 
-    TowerUnassignedPlug unassigned[SEMControlTower::MAX_UNASSIGNED_PLUGS];
+    static TowerUnassignedPlug unassigned[SEMControlTower::MAX_UNASSIGNED_PLUGS];
     size_t uCount = 0;
     g_tower.getUnassignedPlugsSnapshot(unassigned, SEMControlTower::MAX_UNASSIGNED_PLUGS, uCount);
 
@@ -271,7 +274,7 @@ void loop() {
     struct tm espTm = {};
     getLocalTime(&espTm, 10);
 
-    TowerTickEvent ev;
+    static TowerTickEvent ev;
     if (g_tower.tick(espTm, ev)) {
         char ts[24];
         formatNowTimestamp(ts, sizeof(ts));

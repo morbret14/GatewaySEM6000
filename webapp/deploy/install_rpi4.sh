@@ -31,8 +31,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=${RUN_USER}
+AmbientCapabilities=CAP_DAC_READ_SEARCH
 WorkingDirectory=${WEBAPP_DIR}
-ExecStart=${WEBAPP_DIR}/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8090
+ExecStart=${WEBAPP_DIR}/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8090 --timeout-graceful-shutdown 2
 Restart=on-failure
 RestartSec=5
 

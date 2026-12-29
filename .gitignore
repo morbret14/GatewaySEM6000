@@ -11,3 +11,4 @@ webapp/.env
 webapp/ota_staging/
 webapp/*.db
 webapp/*.db-*
+diagnostics/

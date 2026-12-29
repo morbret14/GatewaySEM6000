@@ -26,6 +26,8 @@ class LocalHistoryStore:
     # Échantillonnage max en base : 1 point toutes les 60 s par couple (tour, prise) pour préserver le disque
     MIN_SAMPLE_INTERVAL_SEC = 60
     RETENTION_DAYS_RSSI = 15
+    RETENTION_DAYS_HEALTH_FINE = 30
+    RETENTION_DAYS_HEALTH_HOURLY = 180
     MAX_AUDIT_ROWS = 2000
 
     def __init__(self, db_path: Path) -> None:
@@ -33,6 +35,7 @@ class LocalHistoryStore:
         self._lock = threading.Lock()
         self._last_sample_ts: Dict[Tuple[str, str], float] = {}
         self._last_purge_ts: float = 0.0
+        self._last_hourly_health_bucket: int = -1
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -69,6 +72,17 @@ class LocalHistoryStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_ts
                     ON audit_events(ts_epoch DESC);
+
+                CREATE TABLE IF NOT EXISTS health_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_epoch INTEGER NOT NULL,
+                    ts_iso TEXT NOT NULL,
+                    overall_status TEXT NOT NULL,
+                    is_hourly_anchor INTEGER NOT NULL DEFAULT 0,
+                    metrics_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_health_ts
+                    ON health_snapshots(ts_epoch DESC);
                 """
             )
 
@@ -232,6 +246,145 @@ class LocalHistoryStore:
                     "target_uid": str(r["target_uid"] or ""),
                     "summary_fr": str(r["summary_fr"]),
                     "details": det,
+                }
+            )
+        return out
+
+    def record_health_snapshot(self, overall_status: str, metrics: Dict[str, Any]) -> None:
+        now = int(time.time())
+        ts_iso = now_iso_local()
+        hour_bucket = now // 3600
+        is_anchor = 0
+        with self._lock, self._connect() as conn:
+            if self._last_hourly_health_bucket < 0:
+                row = conn.execute(
+                    "SELECT ts_epoch FROM health_snapshots WHERE is_hourly_anchor = 1 ORDER BY ts_epoch DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    self._last_hourly_health_bucket = int(row["ts_epoch"]) // 3600
+            if hour_bucket != self._last_hourly_health_bucket:
+                is_anchor = 1
+                self._last_hourly_health_bucket = hour_bucket
+
+            payload_str = json.dumps(metrics, ensure_ascii=False, separators=(",", ":"))
+            conn.execute(
+                """
+                INSERT INTO health_snapshots(ts_epoch, ts_iso, overall_status, is_hourly_anchor, metrics_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (now, ts_iso, overall_status, is_anchor, payload_str),
+            )
+            # Rétention étagée :
+            #  - 30 jours complets au pas fin (ex. 5 min)
+            #  - 30 à 180 jours condensés à 1 point d'ancrage par heure
+            fine_cutoff = now - self.RETENTION_DAYS_HEALTH_FINE * 86400
+            hourly_cutoff = now - self.RETENTION_DAYS_HEALTH_HOURLY * 86400
+            conn.execute(
+                "DELETE FROM health_snapshots WHERE ts_epoch < ? AND is_hourly_anchor = 0",
+                (fine_cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM health_snapshots WHERE ts_epoch < ?",
+                (hourly_cutoff,),
+            )
+
+    def get_health_history_summary(self, hours: int = 24) -> Dict[str, Any]:
+        cutoff = int(time.time() - max(1, min(hours, 24 * 180)) * 3600)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts_epoch, ts_iso, overall_status, metrics_json
+                FROM health_snapshots
+                WHERE ts_epoch >= ?
+                ORDER BY ts_epoch ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        total = len(rows)
+        ok_cnt = 0
+        warn_cnt = 0
+        alert_cnt = 0
+        max_cpu_temp: Optional[float] = None
+        min_heap_by_tower: Dict[str, float] = {}
+        max_frag_by_tower: Dict[str, float] = {}
+        max_domoticz_delta_wh = 0
+
+        for r in rows:
+            st = str(r["overall_status"])
+            if st == "OK":
+                ok_cnt += 1
+            elif st == "WARN":
+                warn_cnt += 1
+            else:
+                alert_cnt += 1
+
+            try:
+                m = json.loads(r["metrics_json"])
+            except Exception:
+                continue
+
+            cpu_t = m.get("host", {}).get("cpu_temp_c")
+            if cpu_t is not None:
+                val_t = float(cpu_t)
+                if max_cpu_temp is None or val_t > max_cpu_temp:
+                    max_cpu_temp = round(val_t, 1)
+
+            dom_d = int(m.get("domoticz", {}).get("max_abs_delta_wh", 0) or 0)
+            if dom_d > max_domoticz_delta_wh:
+                max_domoticz_delta_wh = dom_d
+
+            for t_uid, tm in (m.get("towers") or {}).items():
+                min_kb = tm.get("min_free_kb")
+                frag_p = tm.get("frag_pct")
+                if min_kb is not None:
+                    v_kb = float(min_kb)
+                    if t_uid not in min_heap_by_tower or v_kb < min_heap_by_tower[t_uid]:
+                        min_heap_by_tower[t_uid] = round(v_kb, 1)
+                if frag_p is not None:
+                    v_fg = float(frag_p)
+                    if t_uid not in max_frag_by_tower or v_fg > max_frag_by_tower[t_uid]:
+                        max_frag_by_tower[t_uid] = round(v_fg, 1)
+
+        return {
+            "window_hours": hours,
+            "samples_count": total,
+            "ok_samples": ok_cnt,
+            "warn_samples": warn_cnt,
+            "alert_samples": alert_cnt,
+            "max_host_cpu_temp_c": max_cpu_temp,
+            "max_domoticz_abs_delta_wh": max_domoticz_delta_wh,
+            "min_heap_kb_by_tower": min_heap_by_tower,
+            "max_frag_pct_by_tower": max_frag_by_tower,
+        }
+
+    def list_recent_health_snapshots(self, limit: int = 72) -> List[Dict[str, Any]]:
+        lim = max(1, min(limit, 500))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts_epoch, ts_iso, overall_status, is_hourly_anchor, metrics_json
+                FROM health_snapshots
+                ORDER BY ts_epoch DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            try:
+                m = json.loads(r["metrics_json"])
+            except Exception:
+                m = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "ts_epoch": int(r["ts_epoch"]),
+                    "ts_iso": str(r["ts_iso"]),
+                    "overall_status": str(r["overall_status"]),
+                    "is_hourly_anchor": bool(r["is_hourly_anchor"]),
+                    "metrics": m,
                 }
             )
         return out

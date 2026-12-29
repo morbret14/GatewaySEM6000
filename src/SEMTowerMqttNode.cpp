@@ -1,10 +1,10 @@
 /**
  * @file SEMTowerMqttNode.cpp
- * @brief Implémentation de SEMTowerMqttNode v0.2.5 (Continuité energy_mirror complète sans double comptage inter-tours + recalage cmd/set_index_wh).
- * @version 0.2.5
+ * @brief Implémentation de SEMTowerMqttNode v0.2.7 (Élimination dépassement de pile loopTask par tampons statiques Core 1, sonde stack_min_free_b & clear_crashes NVS).
+ * @version 0.2.7
  * @requires SEM6000Device >= v0.4.1
- * @requires ManagedSEM6000 >= v0.2.4
- * @requires SEMControlTower >= v0.3.2
+ * @requires ManagedSEM6000 >= v0.2.5
+ * @requires SEMControlTower >= v0.3.3
  */
 
 #include "SEMTowerMqttNode.h"
@@ -12,9 +12,13 @@
 #include <Update.h>
 #include <esp_http_client.h>
 #include <esp_ota_ops.h>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <mdns.h>
 #include <esp_mac.h>
 #include <esp_system.h>
+#include <ctime>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +41,35 @@ private:
 
 static const char* NVS_TOWER_NS = "tower_cfg";
 static uint8_t s_otaChunk[2048];
+static char    s_healthJsonBuf[2880];
+
+// Tampons de sérialisation statiques Core 1 (évitent > 5.5 Ko d'empilement sur la pile loopTask lors des rafales MQTT Retained)
+static char                s_autoDiscPayloadBuf[820];
+static char                s_cfgJsonBuf[832];
+static char                s_activePoolJsonBuf[1088];
+static char                s_telJsonBuf[448];
+static char                s_scanJsonBuf[1792];
+static char                s_plugHwRepJsonBuf[580];
+static char                s_plugTelJsonBuf[448];
+static char                s_plugMirrorJsonBuf[320];
+static TowerUnassignedPlug s_unassignedSnap[SEMControlTower::MAX_UNASSIGNED_PLUGS];
+
+static const char* resetReasonToCode(esp_reset_reason_t r, bool& outAbnormal) {
+    outAbnormal = false;
+    switch (r) {
+        case ESP_RST_POWERON:   return "POWERON";
+        case ESP_RST_EXT:       return "EXT";
+        case ESP_RST_SW:        return "SW";
+        case ESP_RST_PANIC:     outAbnormal = true; return "PANIC";
+        case ESP_RST_INT_WDT:   outAbnormal = true; return "INT_WDT";
+        case ESP_RST_TASK_WDT:  outAbnormal = true; return "TASK_WDT";
+        case ESP_RST_WDT:       outAbnormal = true; return "WDT";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT:  outAbnormal = true; return "BROWNOUT";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "OTHER";
+    }
+}
 
 // Cartouche binaire déterministe scellé dans .rodata à la compilation à partir des macros SSOT
 // (lu directement par la Console Web lors de l'import d'un .bin OTA : zéro heuristique, zéro ambiguïté).
@@ -76,7 +109,18 @@ SEMTowerMqttNode::SEMTowerMqttNode(SEMControlTower& tower)
       m_pendingOtaAtMs(0),
       m_otaExpectedSize(0),
       m_lastTelemetryPubMs(0),
+      m_lastHealthPubMs(0),
       m_lastWifiCheckMs(0),
+      m_bootProbeRecorded(false),
+      m_bootCount(0),
+      m_crashCount(0),
+      m_wifiWasConnected(false),
+      m_wifiDisconnectCount(0),
+      m_hadMqttConnectedOnce(false),
+      m_mqttDisconnectCount(0),
+      m_towerGattOkTotal(0),
+      m_towerGattFailTotal(0),
+      m_learningProbesActive(false),
       m_rxHead(0),
       m_rxTail(0) {
     memset(m_staMac, 0, sizeof(m_staMac));
@@ -92,8 +136,13 @@ SEMTowerMqttNode::SEMTowerMqttNode(SEMControlTower& tower)
     memset(m_brokerHost, 0, sizeof(m_brokerHost));
     memset(m_topicCmdOtaSub, 0, sizeof(m_topicCmdOtaSub));
     memset(m_topicOtaStatusPub, 0, sizeof(m_topicOtaStatusPub));
+    memset(m_topicHealthPub, 0, sizeof(m_topicHealthPub));
+    memset(m_topicCmdDiagSub, 0, sizeof(m_topicCmdDiagSub));
     memset(m_otaUrl, 0, sizeof(m_otaUrl));
     memset(m_otaExpectedMd5, 0, sizeof(m_otaExpectedMd5));
+    strncpy(m_lastResetReason, "UNKNOWN", sizeof(m_lastResetReason) - 1);
+    strncpy(m_lastCrashReason, "NONE", sizeof(m_lastCrashReason) - 1);
+    strncpy(m_learningScope, "all", sizeof(m_learningScope) - 1);
     memset(m_rxQueue, 0, sizeof(m_rxQueue));
     memset(m_plugCache, 0, sizeof(m_plugCache));
 }
@@ -209,6 +258,8 @@ void SEMTowerMqttNode::buildTopicStrings() {
     snprintf(m_topicCmdPinSub,           sizeof(m_topicCmdPinSub),           "sem6000/towers/%s/cmd/pin",             m_towerUid);
     snprintf(m_topicCmdOtaSub,           sizeof(m_topicCmdOtaSub),           "sem6000/towers/%s/cmd/ota",             m_towerUid);
     snprintf(m_topicOtaStatusPub,        sizeof(m_topicOtaStatusPub),        "sem6000/towers/%s/ota/status",          m_towerUid);
+    snprintf(m_topicHealthPub,           sizeof(m_topicHealthPub),           "sem6000/towers/%s/health",              m_towerUid);
+    snprintf(m_topicCmdDiagSub,          sizeof(m_topicCmdDiagSub),          "sem6000/towers/%s/cmd/diag",            m_towerUid);
     snprintf(m_topicCmdModeSub,          sizeof(m_topicCmdModeSub),          "sem6000/towers/%s/cmd/mode",            m_towerUid);
     snprintf(m_topicCmdPollSecSub,       sizeof(m_topicCmdPollSecSub),       "sem6000/towers/%s/cmd/poll_sec",        m_towerUid);
     snprintf(m_topicStateWifiRssiPub,    sizeof(m_topicStateWifiRssiPub),    "sem6000/towers/%s/state/wifi_rssi",     m_towerUid);
@@ -353,6 +404,7 @@ bool SEMTowerMqttNode::connectWifiResilient() {
         Serial.println();
 
         if (WiFi.status() == WL_CONNECTED) {
+            m_wifiWasConnected = true;
             strncpy(m_activeWifiSsid, candidates[i].ssid, sizeof(m_activeWifiSsid) - 1);
             IPAddress ip = WiFi.localIP();
             Serial.printf("  ✅ Wi-Fi connecté (%s : \"%s\") | IP = %u.%u.%u.%u | RSSI = %d dBm\n",
@@ -450,6 +502,7 @@ bool SEMTowerMqttNode::startMqttClient() {
     cfg.session.last_will.qos                   = 1;
     cfg.session.last_will.retain                = 1;
     cfg.network.reconnect_timeout_ms            = 5000;
+    cfg.task.stack_size                         = 6144;
 #else
     cfg.host                                    = m_brokerHost;
     cfg.port                                    = m_brokerPort;
@@ -487,10 +540,51 @@ bool SEMTowerMqttNode::startMqttClient() {
     return true;
 }
 
+void SEMTowerMqttNode::recordBootProbeInNvs() {
+    if (m_bootProbeRecorded) return;
+    m_bootProbeRecorded = true;
+
+    bool isAbnormal = false;
+    const char* code = resetReasonToCode(esp_reset_reason(), isAbnormal);
+    memset(m_lastResetReason, 0, sizeof(m_lastResetReason));
+    strncpy(m_lastResetReason, code, sizeof(m_lastResetReason) - 1);
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_TOWER_NS, false)) {
+        m_bootCount = 1UL;
+        if (isAbnormal) {
+            m_crashCount = 1UL;
+            memset(m_lastCrashReason, 0, sizeof(m_lastCrashReason));
+            strncpy(m_lastCrashReason, code, sizeof(m_lastCrashReason) - 1);
+        }
+        return;
+    }
+
+    m_bootCount  = prefs.getULong("boot_cnt", 0UL) + 1UL;
+    m_crashCount = prefs.getULong("crash_cnt", 0UL);
+    char savedCrash[16] = {0};
+    prefs.getString("last_crsh", savedCrash, sizeof(savedCrash));
+    if (savedCrash[0] != '\0') {
+        memset(m_lastCrashReason, 0, sizeof(m_lastCrashReason));
+        strncpy(m_lastCrashReason, savedCrash, sizeof(m_lastCrashReason) - 1);
+    }
+
+    prefs.putULong("boot_cnt", m_bootCount);
+    if (isAbnormal) {
+        m_crashCount++;
+        memset(m_lastCrashReason, 0, sizeof(m_lastCrashReason));
+        strncpy(m_lastCrashReason, code, sizeof(m_lastCrashReason) - 1);
+        prefs.putULong("crash_cnt", m_crashCount);
+        prefs.putString("last_crsh", m_lastCrashReason);
+    }
+    prefs.end();
+}
+
 void SEMTowerMqttNode::preloadNvsConfig(const SEMTowerBootstrapSeed& seed) {
     if (m_nvsPreloaded) return;
     initHardwareUidAndDefaultName();
     buildTopicStrings();
+    recordBootProbeInNvs();
     loadOrSeedNvsConfig(seed);
     m_nvsPreloaded = true;
 }
@@ -541,13 +635,16 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
     switch (static_cast<esp_mqtt_event_id_t>(eventId)) {
         case MQTT_EVENT_CONNECTED:
             self->m_mqttConnected = true;
+            self->m_hadMqttConnectedOnce = true;
             // Abonnements Tour
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicConfigSub,       1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdWifiSub,      1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdPinSub,       1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdOtaSub,       1);
+            esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdDiagSub,      1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdModeSub,      1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdPollSecSub,   1);
+            esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/policies/observability",   1);
             // Abonnements Pool dynamique & Prises SEM6000
             esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/plugs/+/hardware_config",  1);
             esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/plugs/+/energy_mirror",    1);
@@ -558,6 +655,9 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
             break;
 
         case MQTT_EVENT_DISCONNECTED:
+            if (self->m_mqttConnected && self->m_hadMqttConnectedOnce) {
+                self->m_mqttDisconnectCount = self->m_mqttDisconnectCount + 1UL;
+            }
             self->m_mqttConnected = false;
             break;
 
@@ -708,7 +808,6 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
     if (!m_mqttClient || !m_mqttConnected) return;
 
     char topic[128];
-    char payload[768];
     char devBlock[220];
 
     snprintf(devBlock, sizeof(devBlock),
@@ -717,11 +816,11 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
 
     // 1. Voyant En Ligne (binary_sensor connectivity)
     snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/%s/online/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Statut\",\"unique_id\":\"%s_online\",\"state_topic\":\"%s\","
              "\"payload_on\":\"online\",\"payload_off\":\"offline\",\"device_class\":\"connectivity\",%s}",
              m_friendlyName, m_towerUid, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     // Purge propre sur Mosquitto des anciennes fiches désormais déléguées à la Console Web
     snprintf(topic, sizeof(topic), "homeassistant/select/%s/mode/config", m_towerUid);
@@ -735,20 +834,20 @@ void SEMTowerMqttNode::publishAutoDiscoveryConfigs() {
 
     // 2. Signal Wi-Fi de la Tour ("dbm" en minuscules pour Domoticz MQTTAutoDiscover.cpp:3410)
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/wifi_signal/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Signal Wi-Fi\",\"unique_id\":\"%s_wifi_signal\",\"state_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"unit_of_measurement\":\"dbm\","
              "\"state_class\":\"measurement\",%s}",
              m_friendlyName, m_towerUid, m_topicStateWifiRssiPub, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     // 3. Mémoire Libre SRAM Interne (Free Heap en kB)
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/free_heap/config", m_towerUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Free Heap\",\"unique_id\":\"%s_free_heap\",\"state_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"unit_of_measurement\":\"kB\",\"state_class\":\"measurement\",%s}",
              m_friendlyName, m_towerUid, m_topicStateFreeHeapPub, m_topicStatusLwt, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     // Re-publier également les fiches Auto-Discovery des prises actuellement prises en charge par cette Tour
     for (size_t i = 0; i < MAX_PLUG_CACHE_ENTRIES; i++) {
@@ -762,7 +861,6 @@ void SEMTowerMqttNode::publishPlugAutoDiscovery(PlugNodeCache& entry) {
     if (!m_mqttClient || !m_mqttConnected || entry.plugUid[0] == '\0') return;
 
     char topic[128];
-    char payload[820];
     char devBlock[240];
     char availTopic[80];
 
@@ -774,34 +872,34 @@ void SEMTowerMqttNode::publishPlugAutoDiscovery(PlugNodeCache& entry) {
 
     // 1. Interrupteur Relais ON/OFF (avec support natif des Timers / Schedulers / Random de Domoticz)
     snprintf(topic, sizeof(topic), "homeassistant/switch/%s/relay/config", entry.plugUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Relais\",\"unique_id\":\"%s_relay\","
              "\"state_topic\":\"sem6000/plugs/%s/state/relay\","
              "\"command_topic\":\"sem6000/plugs/%s/cmd/relay\","
              "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
              "\"availability_topic\":\"%s\",%s}",
              name, entry.plugUid, entry.plugUid, entry.plugUid, availTopic, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     // 2. Puissance Active Métrologique 0x0400 (W) — mariée automatiquement par Domoticz au compteur kWh
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/power/config", entry.plugUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Puissance\",\"unique_id\":\"%s_power\","
              "\"state_topic\":\"sem6000/plugs/%s/state/power_w\","
              "\"availability_topic\":\"%s\",\"unit_of_measurement\":\"W\","
              "\"device_class\":\"power\",\"state_class\":\"measurement\",%s}",
              name, entry.plugUid, entry.plugUid, availTopic, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     // 3. Index Perpétuel Monotone (kWh, total_increasing -> crée le compteur combiné General / kWh dans Domoticz)
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/energy/config", entry.plugUid);
-    snprintf(payload, sizeof(payload),
+    snprintf(s_autoDiscPayloadBuf, sizeof(s_autoDiscPayloadBuf),
              "{\"name\":\"%s - Énergie\",\"unique_id\":\"%s_energy\","
              "\"state_topic\":\"sem6000/plugs/%s/state/energy_kwh\","
              "\"availability_topic\":\"%s\",\"unit_of_measurement\":\"kWh\","
              "\"device_class\":\"energy\",\"state_class\":\"total_increasing\",%s}",
              name, entry.plugUid, entry.plugUid, availTopic, devBlock);
-    esp_mqtt_client_publish(m_mqttClient, topic, payload, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_autoDiscPayloadBuf, 0, 1, 1);
 
     entry.discoveryPublished = true;
 }
@@ -825,8 +923,7 @@ void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
     const esp_partition_t* runPart = esp_ota_get_running_partition();
     const char* partLabel = (runPart && runPart->label[0] != '\0') ? runPart->label : "app";
 
-    char json[832];
-    snprintf(json, sizeof(json),
+    snprintf(s_cfgJsonBuf, sizeof(s_cfgJsonBuf),
              "{\"tower_uid\":\"%s\",\"friendly_name\":\"%s\","
              "\"fw_version\":\"%s\",\"ota_partition\":\"%s\","
              "\"poll_period_sec\":%lu,\"adv_silence_sec\":%lu,"
@@ -857,31 +954,30 @@ void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
              m_brokerHost, (unsigned)m_brokerPort,
              m_brokerDiscoveredViaMdns ? "true" : "false");
 
-    esp_mqtt_client_publish(m_mqttClient, m_topicConfigCurrentPub, json, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, m_topicConfigCurrentPub, s_cfgJsonBuf, 0, 1, 1);
 }
 
 void SEMTowerMqttNode::publishActivePoolSnapshot() {
     if (!m_mqttClient || !m_mqttConnected) return;
 
-    char json[1024];
     size_t pos = 0;
     size_t mCount = m_tower.getManagedCount();
-    pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+    pos += (size_t)snprintf(s_activePoolJsonBuf + pos, sizeof(s_activePoolJsonBuf) - pos,
                             "{\"tower_uid\":\"%s\",\"managed_count\":%u,\"plugs\":[",
                             m_towerUid, (unsigned)mCount);
 
-    for (size_t i = 0; i < mCount && (pos + 120 < sizeof(json)); i++) {
+    for (size_t i = 0; i < mCount && (pos + 120 < sizeof(s_activePoolJsonBuf)); i++) {
         TowerManagedStatus st;
         if (!m_tower.getManagedSlotStatus(i, st)) continue;
         char pUid[28] = {0};
         macToPlugUid(st.mac, pUid);
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+        pos += (size_t)snprintf(s_activePoolJsonBuf + pos, sizeof(s_activePoolJsonBuf) - pos,
                                 "%s{\"plug_uid\":\"%s\",\"mac\":\"%s\",\"friendly_name\":\"%s\",\"perpetual_wh\":%lu}",
                                 (i > 0) ? "," : "",
                                 pUid, st.mac, st.label, (unsigned long)st.perpetualIndexWh);
     }
-    snprintf(json + pos, sizeof(json) - pos, "]}");
-    esp_mqtt_client_publish(m_mqttClient, m_topicActivePoolPub, json, 0, 1, 1);
+    snprintf(s_activePoolJsonBuf + pos, sizeof(s_activePoolJsonBuf) - pos, "]}");
+    esp_mqtt_client_publish(m_mqttClient, m_topicActivePoolPub, s_activePoolJsonBuf, 0, 1, 1);
 }
 
 void SEMTowerMqttNode::publishTelemetryAndScanState() {
@@ -890,9 +986,8 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
     TowerPassiveScanStats scanStats;
     m_tower.getPassiveScanStats(scanStats);
 
-    TowerUnassignedPlug unassigned[SEMControlTower::MAX_UNASSIGNED_PLUGS];
     size_t unassignedCount = 0;
-    m_tower.getUnassignedPlugsSnapshot(unassigned, SEMControlTower::MAX_UNASSIGNED_PLUGS, unassignedCount);
+    m_tower.getUnassignedPlugsSnapshot(s_unassignedSnap, SEMControlTower::MAX_UNASSIGNED_PLUGS, unassignedCount);
     size_t managedCount = m_tower.getManagedCount();
 
     // 1. Trio Domoticz de la Tour (Statut LWT, Signal Wi-Fi, Free Heap)
@@ -910,8 +1005,7 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
     esp_mqtt_client_publish(m_mqttClient, m_topicStateFreeHeapPub, numBuf, 0, 0, 0);
 
     // 2. Rapport JSON technique de la Tour pour la Console Web (sem6000/towers/<uid>/telemetry)
-    char telJson[448];
-    snprintf(telJson, sizeof(telJson),
+    snprintf(s_telJsonBuf, sizeof(s_telJsonBuf),
              "{\"uid\":\"%s\",\"name\":\"%s\",\"uptime_s\":%lu,\"free_heap_b\":%lu,"
              "\"wifi_ssid\":\"%s\",\"wifi_rssi\":%ld,\"mode\":\"%s\",\"ble_scan_active\":%s,\"pause_rem_s\":%lu,"
              "\"managed_count\":%u,\"ble_frames\":%lu,\"sem_frames\":%lu,\"gatt_sessions\":%lu,\"skipped_silent\":%lu}",
@@ -929,12 +1023,11 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
              (unsigned long)scanStats.totalSem6000FramesMatched,
              (unsigned long)scanStats.gattSessionCount,
              (unsigned long)scanStats.skippedSilentTotal);
-    esp_mqtt_client_publish(m_mqttClient, m_topicTelemetryJson, telJson, 0, 0, 0);
+    esp_mqtt_client_publish(m_mqttClient, m_topicTelemetryJson, s_telJsonBuf, 0, 0, 0);
 
     // 3. Inventaire JSON complet du Scan Passif BLE (Pool géré + Prises hors pool pour la Matrice Radio Web)
-    char scanJson[1792];
     size_t pos = 0;
-    pos += (size_t)snprintf(scanJson + pos, sizeof(scanJson) - pos,
+    pos += (size_t)snprintf(s_scanJsonBuf + pos, sizeof(s_scanJsonBuf) - pos,
                             "{\"tower_uid\":\"%s\",\"ble_scan_active\":%s,\"managed_count\":%u,\"unassigned_count\":%u,\"managed\":[",
                             m_towerUid,
                             scanStats.passiveScanActive ? "true" : "false",
@@ -942,11 +1035,11 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
                             (unsigned)unassignedCount);
 
     size_t mWritten = 0;
-    for (size_t i = 0; i < managedCount && (pos + 130 < sizeof(scanJson)); i++) {
+    for (size_t i = 0; i < managedCount && (pos + 130 < sizeof(s_scanJsonBuf)); i++) {
         TowerManagedStatus ms;
         if (!m_tower.getManagedSlotStatus(i, ms) || !ms.advSeenEver) continue;
         uint32_t ageSec = (ms.lastSeenAgeMs == UINT32_MAX) ? 9999UL : (ms.lastSeenAgeMs / 1000UL);
-        pos += (size_t)snprintf(scanJson + pos, sizeof(scanJson) - pos,
+        pos += (size_t)snprintf(s_scanJsonBuf + pos, sizeof(s_scanJsonBuf) - pos,
                                 "%s{\"mac\":\"%s\",\"hw\":\"%s\",\"rssi\":%d,\"avg_rssi\":%.1f,\"frames\":%lu,\"age_s\":%lu}",
                                 (mWritten > 0) ? "," : "",
                                 ms.mac,
@@ -958,11 +1051,11 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
         mWritten++;
     }
 
-    pos += (size_t)snprintf(scanJson + pos, sizeof(scanJson) - pos, "],\"unassigned\":[");
+    pos += (size_t)snprintf(s_scanJsonBuf + pos, sizeof(s_scanJsonBuf) - pos, "],\"unassigned\":[");
 
-    for (size_t i = 0; i < unassignedCount && (pos + 115 < sizeof(scanJson)); i++) {
-        const TowerUnassignedPlug& u = unassigned[i];
-        pos += (size_t)snprintf(scanJson + pos, sizeof(scanJson) - pos,
+    for (size_t i = 0; i < unassignedCount && (pos + 115 < sizeof(s_scanJsonBuf)); i++) {
+        const TowerUnassignedPlug& u = s_unassignedSnap[i];
+        pos += (size_t)snprintf(s_scanJsonBuf + pos, sizeof(s_scanJsonBuf) - pos,
                                 "%s{\"mac\":\"%s\",\"hw\":\"%s\",\"rssi\":%d,\"avg_rssi\":%.1f,\"frames\":%lu,\"age_s\":%lu}",
                                 (i > 0) ? "," : "",
                                 u.mac,
@@ -972,24 +1065,258 @@ void SEMTowerMqttNode::publishTelemetryAndScanState() {
                                 (unsigned long)u.advFrameCount,
                                 (unsigned long)(u.lastSeenAgeMs / 1000UL));
     }
-    snprintf(scanJson + pos, sizeof(scanJson) - pos, "]}");
-    esp_mqtt_client_publish(m_mqttClient, m_topicPassiveScanJson, scanJson, 0, 0, 1);
+    snprintf(s_scanJsonBuf + pos, sizeof(s_scanJsonBuf) - pos, "]}");
+    esp_mqtt_client_publish(m_mqttClient, m_topicPassiveScanJson, s_scanJsonBuf, 0, 0, 1);
 }
 
 void SEMTowerMqttNode::publishFullStateNow() {
     publishEffectiveConfigSnapshot();
     publishActivePoolSnapshot();
     publishTelemetryAndScanState();
-    m_lastTelemetryPubMs = millis();
+    publishHealthReport();
+    uint32_t nowMs = millis();
+    m_lastTelemetryPubMs = nowMs;
+    m_lastHealthPubMs    = nowMs;
+}
+
+bool SEMTowerMqttNode::isPlugInLearningScope(const PlugNodeCache& p) const {
+    if (!m_learningProbesActive) return false;
+    if (m_learningScope[0] == '\0' || strcasecmp(m_learningScope, "all") == 0) return true;
+    if (strcasecmp(m_learningScope, m_towerUid) == 0) return true;
+    if (p.plugUid[0] != '\0' && strcasecmp(m_learningScope, p.plugUid) == 0) return true;
+    if (p.mac[0] != '\0' && strcasecmp(m_learningScope, p.mac) == 0) return true;
+    return false;
+}
+
+void SEMTowerMqttNode::publishHealthReport() {
+    if (!m_mqttClient || !m_mqttConnected) return;
+
+    TowerPassiveScanStats scanStats;
+    m_tower.getPassiveScanStats(scanStats);
+
+    uint32_t heapFree    = (uint32_t)ESP.getFreeHeap();
+    uint32_t heapMinFree = (uint32_t)ESP.getMinFreeHeap();
+    uint32_t heapTotal   = (uint32_t)heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint32_t heapLargest = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    float    fragPct     = (heapFree > 0UL && heapLargest <= heapFree)
+                               ? (100.0f * (1.0f - ((float)heapLargest / (float)heapFree)))
+                               : 0.0f;
+    uint32_t psramFree   = (uint32_t)ESP.getFreePsram();
+    uint32_t psramTotal  = (uint32_t)ESP.getPsramSize();
+    uint32_t stackMinFree= (uint32_t)(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
+
+    time_t nowEp = time(nullptr);
+    struct tm tInfo = {};
+    bool ntpOk = (nowEp > 0 && localtime_r(&nowEp, &tInfo) != nullptr && (tInfo.tm_year + 1900) >= 2025);
+
+    const esp_partition_t* runPart = esp_ota_get_running_partition();
+    const char* partLabel = (runPart && runPart->label[0] != '\0') ? runPart->label : "app";
+    bool secConfigured = hasSecondaryWifi();
+    const char* activeSlot =
+        (secConfigured && m_activeWifiSsid[0] != '\0' && strcmp(m_activeWifiSsid, m_wifiSsid2) == 0)
+            ? "secondary"
+            : "primary";
+    int32_t wifiRssi = isWifiConnected() ? WiFi.RSSI() : -100;
+
+    bool anyLearningForThisTower = false;
+    if (m_learningProbesActive) {
+        if (m_learningScope[0] == '\0' ||
+            strcasecmp(m_learningScope, "all") == 0 ||
+            strcasecmp(m_learningScope, m_towerUid) == 0) {
+            anyLearningForThisTower = true;
+        } else {
+            for (size_t i = 0; i < MAX_PLUG_CACHE_ENTRIES; i++) {
+                if (m_plugCache[i].inUse && m_plugCache[i].currentlyAssigned && isPlugInLearningScope(m_plugCache[i])) {
+                    anyLearningForThisTower = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t pos = 0;
+    pos += (size_t)snprintf(
+        s_healthJsonBuf + pos,
+        sizeof(s_healthJsonBuf) - pos,
+        "{\"uid\":\"%s\",\"name\":\"%s\",\"fw_version\":\"%s\",\"ota_partition\":\"%s\","
+        "\"uptime_s\":%lu,\"ntp_synced\":%s,"
+        "\"boot\":{\"boot_count\":%lu,\"crash_count\":%lu,\"last_reset\":\"%s\",\"last_crash\":\"%s\"},"
+        "\"heap\":{\"free_b\":%lu,\"min_free_b\":%lu,\"total_b\":%lu,\"largest_block_b\":%lu,\"frag_pct\":%.1f,"
+        "\"psram_free_b\":%lu,\"psram_total_b\":%lu,\"stack_min_free_b\":%lu},"
+        "\"net\":{\"wifi_rssi\":%ld,\"wifi_ssid\":\"%s\",\"wifi_slot\":\"%s\","
+        "\"wifi_disconnects\":%lu,\"mqtt_disconnects\":%lu},"
+        "\"gatt\":{\"sessions_total\":%lu,\"ok_total\":%lu,\"fail_total\":%lu,\"skipped_silent\":%lu},"
+        "\"learning_active\":%s,\"plugs_l1\":[",
+        m_towerUid,
+        m_friendlyName,
+        SEM_TOWER_MQTT_NODE_VERSION_STR,
+        partLabel,
+        (unsigned long)(millis() / 1000UL),
+        ntpOk ? "true" : "false",
+        (unsigned long)m_bootCount,
+        (unsigned long)m_crashCount,
+        m_lastResetReason,
+        m_lastCrashReason,
+        (unsigned long)heapFree,
+        (unsigned long)heapMinFree,
+        (unsigned long)heapTotal,
+        (unsigned long)heapLargest,
+        fragPct,
+        (unsigned long)psramFree,
+        (unsigned long)psramTotal,
+        (unsigned long)stackMinFree,
+        (long)wifiRssi,
+        m_activeWifiSsid,
+        activeSlot,
+        (unsigned long)m_wifiDisconnectCount,
+        (unsigned long)m_mqttDisconnectCount,
+        (unsigned long)scanStats.gattSessionCount,
+        (unsigned long)m_towerGattOkTotal,
+        (unsigned long)m_towerGattFailTotal,
+        (unsigned long)scanStats.skippedSilentTotal,
+        anyLearningForThisTower ? "true" : "false");
+
+    size_t l1Written = 0;
+    for (size_t i = 0; i < MAX_PLUG_CACHE_ENTRIES && (pos + 120 < sizeof(s_healthJsonBuf)); i++) {
+        const PlugNodeCache& p = m_plugCache[i];
+        if (!p.inUse || !p.currentlyAssigned) continue;
+        uint32_t failSum = p.gattFailConnectCount + p.gattFailAuthCount + p.gattFailCmdCount;
+        pos += (size_t)snprintf(
+            s_healthJsonBuf + pos,
+            sizeof(s_healthJsonBuf) - pos,
+            "%s{\"uid\":\"%s\",\"ok\":%lu,\"fail\":%lu,\"consec_fail\":%u}",
+            (l1Written > 0) ? "," : "",
+            p.plugUid,
+            (unsigned long)p.gattOkCount,
+            (unsigned long)failSum,
+            (unsigned)p.consecutiveFails);
+        l1Written++;
+    }
+
+    if (anyLearningForThisTower && (pos + 40 < sizeof(s_healthJsonBuf))) {
+        pos += (size_t)snprintf(s_healthJsonBuf + pos, sizeof(s_healthJsonBuf) - pos, "],\"plugs_l2\":[");
+        size_t l2Written = 0;
+        for (size_t i = 0; i < MAX_PLUG_CACHE_ENTRIES && (pos + 210 < sizeof(s_healthJsonBuf)); i++) {
+            const PlugNodeCache& p = m_plugCache[i];
+            if (!p.inUse || !p.currentlyAssigned || !isPlugInLearningScope(p)) continue;
+            uint32_t avgMs = (p.emaDurationMs > 0.5f) ? (uint32_t)(p.emaDurationMs + 0.5f) : (uint32_t)p.lastDurationMs;
+            if (p.hasPlugDriftSample) {
+                pos += (size_t)snprintf(
+                    s_healthJsonBuf + pos,
+                    sizeof(s_healthJsonBuf) - pos,
+                    "%s{\"uid\":\"%s\",\"fail_conn\":%lu,\"fail_auth\":%lu,\"fail_cmd\":%lu,"
+                    "\"last_ms\":%u,\"avg_ms\":%lu,\"max_ms\":%u,"
+                    "\"grey_defers\":%lu,\"b2_catchups\":%lu,\"max_delta_wh\":%lu,\"drift_s\":%d}",
+                    (l2Written > 0) ? "," : "",
+                    p.plugUid,
+                    (unsigned long)p.gattFailConnectCount,
+                    (unsigned long)p.gattFailAuthCount,
+                    (unsigned long)p.gattFailCmdCount,
+                    (unsigned)p.lastDurationMs,
+                    (unsigned long)avgMs,
+                    (unsigned)p.maxDurationMs,
+                    (unsigned long)p.greyZoneDeferCount,
+                    (unsigned long)p.b2CatchupCount,
+                    (unsigned long)p.maxSingleDeltaWh,
+                    (int)p.lastPlugDriftSec);
+            } else {
+                pos += (size_t)snprintf(
+                    s_healthJsonBuf + pos,
+                    sizeof(s_healthJsonBuf) - pos,
+                    "%s{\"uid\":\"%s\",\"fail_conn\":%lu,\"fail_auth\":%lu,\"fail_cmd\":%lu,"
+                    "\"last_ms\":%u,\"avg_ms\":%lu,\"max_ms\":%u,"
+                    "\"grey_defers\":%lu,\"b2_catchups\":%lu,\"max_delta_wh\":%lu,\"drift_s\":null}",
+                    (l2Written > 0) ? "," : "",
+                    p.plugUid,
+                    (unsigned long)p.gattFailConnectCount,
+                    (unsigned long)p.gattFailAuthCount,
+                    (unsigned long)p.gattFailCmdCount,
+                    (unsigned)p.lastDurationMs,
+                    (unsigned long)avgMs,
+                    (unsigned)p.maxDurationMs,
+                    (unsigned long)p.greyZoneDeferCount,
+                    (unsigned long)p.b2CatchupCount,
+                    (unsigned long)p.maxSingleDeltaWh);
+            }
+            l2Written++;
+        }
+    }
+
+    snprintf(s_healthJsonBuf + pos, sizeof(s_healthJsonBuf) - pos, "]}");
+    esp_mqtt_client_publish(m_mqttClient, m_topicHealthPub, s_healthJsonBuf, 0, 0, 1);
+}
+
+void SEMTowerMqttNode::handleObservabilityPolicyUpdate(const char* jsonStr) {
+    if (!jsonStr || jsonStr[0] == '\0') return;
+    bool active = false;
+    extractJsonBool(jsonStr, "learning_active", active);
+    char scope[32] = {0};
+    if (!extractJsonString(jsonStr, "learning_scope", scope, sizeof(scope)) || scope[0] == '\0') {
+        strncpy(scope, "all", sizeof(scope) - 1);
+    }
+    bool changed = (m_learningProbesActive != active) || (strcasecmp(m_learningScope, scope) != 0);
+    m_learningProbesActive = active;
+    memset(m_learningScope, 0, sizeof(m_learningScope));
+    strncpy(m_learningScope, scope, sizeof(m_learningScope) - 1);
+    if (changed) {
+        publishHealthReport();
+        m_lastHealthPubMs = millis();
+    }
+}
+
+void SEMTowerMqttNode::handleDiagCommand(const char* jsonStr) {
+    char action[24] = {0};
+    if (jsonStr && jsonStr[0] != '\0') {
+        if (!extractJsonString(jsonStr, "action", action, sizeof(action))) {
+            strncpy(action, jsonStr, sizeof(action) - 1);
+        }
+    }
+    if (strcasecmp(action, "reset_l2") == 0) {
+        for (size_t i = 0; i < MAX_PLUG_CACHE_ENTRIES; i++) {
+            PlugNodeCache& p = m_plugCache[i];
+            p.gattOkCount          = 0;
+            p.gattFailConnectCount = 0;
+            p.gattFailAuthCount    = 0;
+            p.gattFailCmdCount     = 0;
+            p.greyZoneDeferCount   = 0;
+            p.b2CatchupCount       = 0;
+            p.emaDurationMs        = 0.0f;
+            p.lastDurationMs       = 0;
+            p.maxDurationMs        = 0;
+            p.maxSingleDeltaWh     = 0;
+            p.lastPlugDriftSec     = 0;
+            p.hasPlugDriftSample   = false;
+        }
+        m_towerGattOkTotal   = 0;
+        m_towerGattFailTotal = 0;
+    } else if (strcasecmp(action, "clear_crashes") == 0) {
+        m_crashCount = 0;
+        memset(m_lastCrashReason, 0, sizeof(m_lastCrashReason));
+        strncpy(m_lastCrashReason, "NONE", sizeof(m_lastCrashReason) - 1);
+        if (strcmp(m_lastResetReason, "PANIC") == 0 ||
+            strcmp(m_lastResetReason, "TASK_WDT") == 0 ||
+            strcmp(m_lastResetReason, "INT_WDT") == 0 ||
+            strcmp(m_lastResetReason, "WDT") == 0 ||
+            strcmp(m_lastResetReason, "BROWNOUT") == 0) {
+            strncpy(m_lastResetReason, "SW_ACK", sizeof(m_lastResetReason) - 1);
+        }
+        Preferences prefs;
+        if (prefs.begin(NVS_TOWER_NS, false)) {
+            prefs.putULong("crash_cnt", 0UL);
+            prefs.putString("last_crsh", "NONE");
+            prefs.end();
+        }
+    }
+    publishHealthReport();
+    m_lastHealthPubMs = millis();
 }
 
 void SEMTowerMqttNode::publishPlugHardwareReported(const PlugNodeCache& entry, const ManagedSanitizeReport& san) {
     if (!m_mqttClient || !m_mqttConnected || !san.settingsReadOk) return;
 
     char topic[96];
-    char json[580];
     snprintf(topic, sizeof(topic), "sem6000/plugs/%s/hardware_config/current", entry.plugUid);
-    snprintf(json, sizeof(json),
+    snprintf(s_plugHwRepJsonBuf, sizeof(s_plugHwRepJsonBuf),
              "{\"plug_uid\":\"%s\",\"tower_uid\":\"%s\","
              "\"led_ring_enabled\":%s,\"overload_pmax_w\":%u,"
              "\"reduced_period_enabled\":%s,\"standard_eur_per_kwh\":%.2f,\"reduced_eur_per_kwh\":%.2f,"
@@ -1015,7 +1342,7 @@ void SEMTowerMqttNode::publishPlugHardwareReported(const PlugNodeCache& entry, c
              san.pinChangedThisCycle ? "true" : "false",
              san.settingsModified ? "true" : "false",
              san.executedThisCycle ? "true" : "false");
-    esp_mqtt_client_publish(m_mqttClient, topic, json, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_plugHwRepJsonBuf, 0, 1, 1);
 }
 
 void SEMTowerMqttNode::publishPlugRelayFeedback(PlugNodeCache& entry, bool relayOn) {
@@ -1103,9 +1430,8 @@ void SEMTowerMqttNode::publishPlugPollTelemetry(PlugNodeCache& entry, const Towe
     esp_mqtt_client_publish(m_mqttClient, topic, valBuf, 0, 0, 0);
 
     // 3. Télémétrie JSON consolidée (Retained) pour la Console Web & l'agrégateur de Tension Secteur
-    char telJson[448];
     snprintf(topic, sizeof(topic), "sem6000/plugs/%s/state/telemetry", entry.plugUid);
-    snprintf(telJson, sizeof(telJson),
+    snprintf(s_plugTelJsonBuf, sizeof(s_plugTelJsonBuf),
              "{\"plug_uid\":\"%s\",\"mac\":\"%s\",\"tower_uid\":\"%s\",\"hw\":\"%s\","
              "\"relay_on\":%s,\"power_w\":%.2f,\"energy_wh\":%lu,\"energy_kwh\":%.3f,"
              "\"voltage_v\":%u,\"current_a\":%.3f,\"freq_hz\":%u,"
@@ -1125,12 +1451,11 @@ void SEMTowerMqttNode::publishPlugPollTelemetry(PlugNodeCache& entry, const Towe
              r.loadPercent,
              (int)ev.advRssiDbm,
              r.needsUserDecision ? "true" : "false");
-    esp_mqtt_client_publish(m_mqttClient, topic, telJson, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_plugTelJsonBuf, 0, 1, 1);
 
     // 4. Miroir Énergétique Inter-Tours (Retained) pour continuité sans saut lors d'un transfert de Tour
-    char mirrorJson[320];
     snprintf(topic, sizeof(topic), "sem6000/plugs/%s/energy_mirror", entry.plugUid);
-    snprintf(mirrorJson, sizeof(mirrorJson),
+    snprintf(s_plugMirrorJsonBuf, sizeof(s_plugMirrorJsonBuf),
              "{\"plug_uid\":\"%s\",\"mac\":\"%s\",\"perpetual_wh\":%lu,"
              "\"last_0400_wh\":%lu,\"last_h23_wh\":%u,\"last_epoch\":%lu,\"updated_by_tower\":\"%s\"}",
              entry.plugUid,
@@ -1140,7 +1465,7 @@ void SEMTowerMqttNode::publishPlugPollTelemetry(PlugNodeCache& entry, const Towe
              (unsigned)entry.mirror.lastH23Wh,
              (unsigned long)entry.mirror.lastCounterEpoch,
              m_towerUid);
-    esp_mqtt_client_publish(m_mqttClient, topic, mirrorJson, 0, 1, 1);
+    esp_mqtt_client_publish(m_mqttClient, topic, s_plugMirrorJsonBuf, 0, 1, 1);
 
     // 5. Confirmation matérielle hardware_config/current (LED Ring, Pmax, Tarif, Hygiène Schedulers/Random/Timer)
     if (r.sanitize.executedThisCycle || r.sanitize.settingsReadOk) {
@@ -1159,8 +1484,21 @@ void SEMTowerMqttNode::notifyTowerEvent(const TowerTickEvent& ev) {
         if (!entry) {
             entry = ensurePlugCacheEntry(nullptr, ev.targetMac);
         }
-        if (entry && ev.relayCommandSuccess) {
-            publishPlugRelayFeedback(*entry, ev.relayTargetState);
+        if (entry) {
+            uint16_t durMs = (ev.sessionDurationMs > 65535UL) ? 65535U : (uint16_t)ev.sessionDurationMs;
+            if (ev.relayCommandSuccess) {
+                m_towerGattOkTotal++;
+                entry->gattOkCount++;
+                entry->lastDurationMs = durMs;
+                entry->emaDurationMs  = (entry->emaDurationMs < 1.0f)
+                                            ? (float)durMs
+                                            : (0.85f * entry->emaDurationMs + 0.15f * (float)durMs);
+                if (durMs > entry->maxDurationMs) entry->maxDurationMs = durMs;
+                publishPlugRelayFeedback(*entry, ev.relayTargetState);
+            } else {
+                m_towerGattFailTotal++;
+                entry->gattFailCmdCount++;
+            }
         }
         return;
     }
@@ -1190,15 +1528,56 @@ void SEMTowerMqttNode::notifyTowerEvent(const TowerTickEvent& ev) {
         if (!entry) return;
 
         if (ev.pollReport.pollSuccess) {
-            if (ev.pollReport.indexMode != INDEX_WAIT_GREY_ZONE) {
+            if (ev.pollReport.indexMode == INDEX_WAIT_GREY_ZONE) {
+                entry->greyZoneDeferCount++;
+                if (ev.pollReport.gattSessionOpened) {
+                    m_towerGattOkTotal++;
+                }
+            } else {
+                m_towerGattOkTotal++;
+                entry->gattOkCount++;
+                uint16_t durMs = (ev.sessionDurationMs > 65535UL) ? 65535U : (uint16_t)ev.sessionDurationMs;
+                entry->lastDurationMs = durMs;
+                entry->emaDurationMs  = (entry->emaDurationMs < 1.0f)
+                                            ? (float)durMs
+                                            : (0.85f * entry->emaDurationMs + 0.15f * (float)durMs);
+                if (durMs > entry->maxDurationMs) {
+                    entry->maxDurationMs = durMs;
+                }
+                if (ev.pollReport.indexMode == INDEX_ABSENCE_RECOVERY) {
+                    entry->b2CatchupCount++;
+                }
+                if (ev.pollReport.deltaWhThisCycle > 0 &&
+                    (uint32_t)ev.pollReport.deltaWhThisCycle > entry->maxSingleDeltaWh) {
+                    entry->maxSingleDeltaWh = (uint32_t)ev.pollReport.deltaWhThisCycle;
+                }
+                if (ev.pollReport.syncStatus == SYNC_PERFORMED_UNBLOCK) {
+                    int32_t d = ev.pollReport.plugDriftAtUnblockSec;
+                    if (d > 32767L) d = 32767L;
+                    if (d < -32768L) d = -32768L;
+                    entry->lastPlugDriftSec   = (int16_t)d;
+                    entry->hasPlugDriftSample = true;
+                }
                 publishPlugPollTelemetry(*entry, ev);
             }
-        } else if (m_mqttClient && m_mqttConnected) {
-            entry->consecutiveFails++;
-            if (entry->consecutiveFails >= 2) {
-                char topic[96];
-                snprintf(topic, sizeof(topic), "sem6000/plugs/%s/availability", entry->plugUid);
-                esp_mqtt_client_publish(m_mqttClient, topic, "offline", 0, 1, 1);
+        } else {
+            if (ev.pollReport.gattSessionOpened) {
+                m_towerGattFailTotal++;
+            }
+            if (ev.pollReport.failStage == POLL_FAIL_BLE_CONNECT) {
+                entry->gattFailConnectCount++;
+            } else if (ev.pollReport.failStage == POLL_FAIL_PIN_AUTH) {
+                entry->gattFailAuthCount++;
+            } else if (ev.pollReport.failStage == POLL_FAIL_GATT_CMD) {
+                entry->gattFailCmdCount++;
+            }
+            if (m_mqttClient && m_mqttConnected) {
+                entry->consecutiveFails++;
+                if (entry->consecutiveFails >= 2) {
+                    char topic[96];
+                    snprintf(topic, sizeof(topic), "sem6000/plugs/%s/availability", entry->plugUid);
+                    esp_mqtt_client_publish(m_mqttClient, topic, "offline", 0, 1, 1);
+                }
             }
         }
     }
@@ -1210,7 +1589,7 @@ void SEMTowerMqttNode::handleAssignedPoolUpdate(const char* jsonStr) {
         char mac[18];
         char friendlyName[40];
     };
-    DesiredPlugItem desired[SEMControlTower::MAX_MANAGED_PLUGS];
+    static DesiredPlugItem desired[SEMControlTower::MAX_MANAGED_PLUGS];
     memset(desired, 0, sizeof(desired));
     size_t desiredCount = 0;
 
@@ -1264,7 +1643,7 @@ void SEMTowerMqttNode::handleAssignedPoolUpdate(const char* jsonStr) {
     }
 
     // Extraction de la liste éventuelle release_pin_macs (exclusions volontaires devant revenir au PIN 0000)
-    char releaseMacs[SEMControlTower::MAX_MANAGED_PLUGS][18];
+    static char releaseMacs[SEMControlTower::MAX_MANAGED_PLUGS][18];
     memset(releaseMacs, 0, sizeof(releaseMacs));
     size_t releaseCount = 0;
     if (jsonStr && jsonStr[0] != '\0') {
@@ -2047,6 +2426,16 @@ void SEMTowerMqttNode::processIncomingMessage(const RxMqttMessage& msg) {
         }
         return;
     }
+    if (strcmp(msg.topic, m_topicCmdDiagSub) == 0) {
+        if (!msg.retained) {
+            handleDiagCommand(msg.payload);
+        }
+        return;
+    }
+    if (strcmp(msg.topic, "sem6000/policies/observability") == 0) {
+        handleObservabilityPolicyUpdate(msg.payload);
+        return;
+    }
     if (strcmp(msg.topic, m_topicAssignedPoolSub) == 0) {
         handleAssignedPoolUpdate(msg.payload);
         return;
@@ -2109,8 +2498,14 @@ void SEMTowerMqttNode::tick() {
     if ((nowMs - m_lastWifiCheckMs) >= WIFI_RECHECK_PERIOD_MS) {
         m_lastWifiCheckMs = nowMs;
         if (!isWifiConnected()) {
+            if (m_wifiWasConnected) {
+                m_wifiDisconnectCount++;
+                m_wifiWasConnected = false;
+            }
             Serial.println("  ⚠️ Liaison Wi-Fi perdue -> tentative de reconnexion résiliente (Primaire / Secondaire)...");
             connectWifiResilient();
+        } else {
+            m_wifiWasConnected = true;
         }
     }
 
@@ -2124,15 +2519,19 @@ void SEMTowerMqttNode::tick() {
         publishFullStateNow();
     }
 
-    // 3. Dépilement non-bloquant des messages MQTT entrants
-    RxMqttMessage rx;
-    while (dequeueIncomingMessage(rx)) {
-        processIncomingMessage(rx);
+    // 3. Dépilement non-bloquant des messages MQTT entrants (tampon statique Core 1 pour préserver la pile loopTask)
+    static RxMqttMessage s_rxScratch;
+    while (dequeueIncomingMessage(s_rxScratch)) {
+        processIncomingMessage(s_rxScratch);
     }
 
-    // 4. Publication périodique de télémétrie & scan passif BLE
+    // 4. Publication périodique de télémétrie (20 s) & rapport de santé boîte noire (60 s)
     if (m_mqttConnected && (nowMs - m_lastTelemetryPubMs) >= TELEMETRY_PUBLISH_PERIOD_MS) {
         m_lastTelemetryPubMs = nowMs;
         publishTelemetryAndScanState();
+    }
+    if (m_mqttConnected && (nowMs - m_lastHealthPubMs) >= HEALTH_PUBLISH_PERIOD_MS) {
+        m_lastHealthPubMs = nowMs;
+        publishHealthReport();
     }
 }

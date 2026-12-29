@@ -22,7 +22,7 @@
  *   - Zéro usage de la classe Arduino String (buffers fixes char[] exclusivement).
  *   - Zéro allocation dynamique dans pollCycle().
  *
- * @version 0.2.4
+ * @version 0.2.5
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  */
 
@@ -35,13 +35,13 @@
 #include "SEM6000Device.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "ManagedSEM6000 v0.2.4 requiert SEM6000Device >= v0.4.1");
+              "ManagedSEM6000 v0.2.5 requiert SEM6000Device >= v0.4.1");
 
 #define MANAGED_SEM6000_VERSION_MAJOR 0
 #define MANAGED_SEM6000_VERSION_MINOR 2
-#define MANAGED_SEM6000_VERSION_PATCH 4
-#define MANAGED_SEM6000_VERSION_HEX   0x000204
-#define MANAGED_SEM6000_VERSION_STR   "0.2.4"
+#define MANAGED_SEM6000_VERSION_PATCH 5
+#define MANAGED_SEM6000_VERSION_HEX   0x000205
+#define MANAGED_SEM6000_VERSION_STR   "0.2.5"
 
 enum ManagedLoadState : uint8_t {
     LOAD_NOMINAL = 0,
@@ -104,8 +104,18 @@ struct ManagedEnergyMirrorState {
     uint32_t lastCounterEpoch;
 };
 
+enum ManagedPollFailStage : uint8_t {
+    POLL_FAIL_NONE = 0,         // Succès (ou report préventif normal en ZONE_GRISE)
+    POLL_FAIL_NTP_UNSYNCED = 1, // Horloge NTP ESP32 non valide (< 2025)
+    POLL_FAIL_BLE_CONNECT = 2,  // Échec d'ouverture de connexion GATT BLE
+    POLL_FAIL_PIN_AUTH = 3,     // Échec d'authentification PIN 32 bits (0x1700)
+    POLL_FAIL_GATT_CMD = 4      // Échec d'échange registre GATT post-authentification (0x0400 / 0x0A00)
+};
+
 struct ManagedPollReport {
     bool                  pollSuccess;
+    bool                  gattSessionOpened;
+    ManagedPollFailStage  failStage;
     bool                  isHw3;
     bool                  inGreyZonePriority;
     ManagedSyncStatus     syncStatus;

@@ -552,7 +552,7 @@ L'architecture est découpée en trois couches distinctes pour isoler le protoco
   * `dailyWh[29 - daysAgo]`
   * `monthlyWh[11 - monthsAgo]`
 
-### Couche 2 : `ManagedSEM6000` (`v0.2.4` — Architecture Simplifiée, Déterministe & Monotone Bi-Génération)
+### Couche 2 : `ManagedSEM6000` (`v0.2.5` — Architecture Simplifiée, Déterministe & Monotone Bi-Génération)
 
 Nous abandonnons les heuristiques complexes de détection de micro-coupures et l'usage de `0xFFF2` au profit d'une architecture déterministe alignée sur le fonctionnement réel de la SEM6000. `ManagedSEM6000` encapsule par **composition forte** une instance `SEM6000Device` et maintient en **NVS (`Preferences`)** le couple **`(m_perpetualIndexWh, m_lastCounterEpoch)`** de chaque prise :
 
@@ -613,12 +613,16 @@ Nous abandonnons les heuristiques complexes de détection de micro-coupures et l
    * **Garde-fou d'époque NTP (`v0.2.4`) :** `pollCycle()` refuse toute exécution tant que l'horloge système ESP32 n'est pas synchronisée (`tm_year + 1900 >= 2025`), empêchant toute corruption de `m_lastCounterEpoch` au démarrage.
    * **Recalage administratif & comportement `total_increasing` de Domoticz (`v0.2.4`) :** `forceSetPerpetualIndexWh(newWh)` recale immédiatement `m_perpetualIndexWh` tout en ancrant `m_lastTotalKwh0400`, `m_lastH23` et `m_lastCounterEpoch` sur l'état courant. **Attention côté Domoticz (`v2026.3`, `state_class: total_increasing`) :** toute *hausse* d'index à chaud passe normalement, mais toute *baisse* envoyée pendant que Domoticz tourne est interprétée comme une remise à zéro du compteur physique et additionnée à l'ancien maximum (`Max_précédent + Nouvel_index`). Une correction à la baisse sans perte d'historique s'effectue donc Domoticz arrêté, suivie du script chirurgical `webapp/deploy/repair_theoule_domoticz.py`.
 
-### Couche 3 : `SEMControlTower` (`v0.3.2`) & `SEMTowerMqttNode` (`v0.2.5`)
+### Couche 3 : `SEMControlTower` (`v0.3.3`) & `SEMTowerMqttNode` (`v0.2.7`)
 Ordonnance dynamiquement le parc de prises par ESP32-S3, publie l'écoute BLE passive vers la Console Web `SEMNetworkController` et alimente Domoticz via MQTT :
 * **Séquencement Radio Strict, Scan Passif Continu (`0 % TX`) & Priorité `ZONE_GRISE` :** Une seule connexion GATT BLE à la fois ; entre les sessions GATT, le scanner passif écoute les trames d'annonces SEM6000 et alimente `sem6000/towers/<uid>/passive_scan`. En mode `Sommeil (Réserve auto-réveillable)`, la radio BLE est intégralement coupée (`0 %` scan, `0` session GATT, autorisé uniquement si `Pool == 0`).
 * **Pool Dynamique Piloté par `MQTT Retained` :** Chaque Tour exécute les affectations de `sem6000/towers/<uid>/assigned_pool`, acquitte dans `active_pool`, applique les consignes matérielles (`LED`, $P_{\max}$, tarif, purge systématique des schedulers/timers/random internes) et publie `sem6000/plugs/<uid>/energy_mirror` après chaque cycle.
 * **Double Profil Wi-Fi Pilotable & Empreinte PIN Salée :** Bascule à distance entre Wi-Fi primaire et secondaire (`wifi_preferred`) avec repli automatique de sécurité à 10 s ; vérification de cohérence inter-tours du PIN 32 bits via une empreinte FNV-1a salée non réversible (`PIN32-#XXXX`).
 * **Mise à Jour Firmware OTA HTTP Sans `Arduino String` (`v0.2.3` – `v0.2.4`) :** Téléchargement HTTP streaming (`<esp_http_client.h>` + `<Update.h>`), suspension temporaire du scan BLE, contrôle de l'octet magique `0xE9` et du `MD5`, anti-rollback au premier `MQTT_EVENT_CONNECTED`, et manifeste déterministe scellé en `.rodata` (`@@SEM6000_FW_MANIFEST|fw=...|tower=...|managed=...|device=...|END@@`) garantissant la cohérence de version entre binaire stagé et Tours en ligne.
+* **Observabilité Embarquée à 2 Niveaux & Durcissement Pile `loopTask` (`v0.2.6` – `v0.2.7`, `BKL-013`) :**
+  * **Boîte noire NVS & Sondes Niveau 1 permanentes (`sem6000/towers/<uid>/health` Retained, 60 s) :** compteurs persistants `boot_count` / `crash_count` / `last_reset` / `last_crash` (`esp_reset_reason()`), métriques mémoire SRAM fine (`free_b`, `min_free_b`, `largest_block_b`, `psram_free_b`, `stack_min_free_b`), coupures `Wi-Fi` / `MQTT` et compteurs `GATT OK / KO` par prise.
+  * **Sondes Niveau 2 débrayables à chaud (`sem6000/policies/observability`) :** autopsie par étape d'échec (`fail_conn`, `fail_auth`, `fail_cmd`), chronométrage GATT (`last_ms`, `avg_ms`, `max_ms`), reports `ZONE_GRISE`, rattrapages `RÉGIME B2`, saut unitaire max Wh et dérive d'horloge interne prise (`drift_s`).
+  * **Immunité contre le dépassement de pile au boot (`v0.2.7`) :** tous les tampons de sérialisation JSON Core 1 résident en SRAM statique hors pile et `loopTask` est dimensionnée à `16 Ko` (`SET_LOOP_TASK_STACK_SIZE(16384)`), maintenant **`~12,7 Ko` de marge libre de pile** même sous rafale initiale `MQTT Retained`.
 
 ---
 

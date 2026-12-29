@@ -14,6 +14,7 @@ let currentPlugFilter = "ALL";
 let currentPlugSort = localStorage.getItem("sem_plug_sort") || "TOWER_NAME";
 let currentEditingPlugUid = null;
 let policyFormDirty = false;
+let obsFormDirty = false;
 let towersGridPointerDown = false;
 let deferredTowersRender = false;
 const pendingTowerCommands = new Map(); // tower_uid -> { checkFn, label, expiresAt }
@@ -948,6 +949,435 @@ function closePlugModal() {
   document.getElementById("plugModalBackdrop").classList.add("hidden");
 }
 
+/* ---------------- OBSERVABILITÉ, SONDES & RÉCONCILIATION DOMOTICZ (BKL-013) ---------------- */
+function populateObservabilityFormIfClean() {
+  const pol = appState.observability_policy;
+  if (!pol) return;
+
+  const pill = document.getElementById("obsLearningStatusPill");
+  if (pill) {
+    if (pol.learning_active) {
+      const remTxt =
+        pol.learning_mode === "PERMANENT"
+          ? "Continu"
+          : `reste ${formatDuration(pol.learning_remaining_s || 0)}`;
+      pill.className = "state-pill MANAGED";
+      pill.textContent = `🔬 Niveau 2 ACTIF (${remTxt})`;
+    } else {
+      pill.className = "state-pill IGNORED";
+      pill.textContent = "🛡️ Niveau 1 seul (sobre)";
+    }
+  }
+
+  const scopeSel = document.getElementById("obsLearningScope");
+  if (scopeSel && !obsFormDirty) {
+    const wanted = pol.learning_scope || "all";
+    let opts = `<option value="all">Tout le parc (toutes Tours &amp; Prises)</option>`;
+    for (const t of appState.towers || []) {
+      opts += `<option value="${esc(t.tower_uid)}">🗼 Tour : ${esc(t.friendly_name)} (${esc(t.tower_uid)})</option>`;
+    }
+    for (const p of (appState.plugs || []).filter((x) => x.admin_state === "MANAGED")) {
+      opts += `<option value="${esc(p.plug_uid)}">🔌 Prise : ${esc(p.friendly_name)} (${esc(p.mac)})</option>`;
+    }
+    scopeSel.innerHTML = opts;
+    scopeSel.value = Array.from(scopeSel.options).some((o) => o.value === wanted) ? wanted : "all";
+  }
+
+  if (obsFormDirty) return;
+  const chkEl = document.getElementById("obsCheckPeriodMin");
+  const tolEl = document.getElementById("obsDomoticzTolWh");
+  const gatEl = document.getElementById("obsGattWarnPct");
+  const modEl = document.getElementById("obsLearningMode");
+  if (chkEl) chkEl.value = String(pol.check_period_min ?? 5);
+  if (tolEl) tolEl.value = String(pol.domoticz_wh_tolerance ?? 15);
+  if (gatEl) gatEl.value = String(pol.gatt_warn_fail_pct ?? 15);
+  if (modEl) modEl.value = String(pol.learning_mode || "OFF");
+}
+
+function renderHealthAndDiagnostics() {
+  populateObservabilityFormIfClean();
+
+  const diag = appState.diagnostics || {};
+  const inv = diag.invariants || { overall_status: "OK", ok_count: 0, warn_count: 0, alert_count: 0, checks: [] };
+  const host = diag.host || {};
+  const dom = diag.domoticz || {};
+  const tr24 = diag.trends_24h || {};
+  const tr30 = diag.trends_30d || {};
+  const obsPol = appState.observability_policy || {};
+  const l2Active = Boolean(obsPol.learning_active);
+
+  // Badge d'alerte rapide dans l'onglet Santé & Sondes
+  const tabBadge = document.getElementById("healthTabBadge");
+  if (tabBadge) {
+    if (inv.alert_count > 0) {
+      tabBadge.textContent = String(inv.alert_count);
+      tabBadge.className = "badge-count";
+    } else if (inv.warn_count > 0) {
+      tabBadge.textContent = String(inv.warn_count);
+      tabBadge.className = "badge-count warn";
+    } else {
+      tabBadge.className = "badge-count hidden";
+    }
+  }
+
+  // 1. Bandeau global + 6 cartes d'invariants
+  const banner = document.getElementById("diagSummaryBanner");
+  if (banner) {
+    const overall = inv.overall_status || "OK";
+    banner.className = `diag-summary-banner ${overall}`;
+    const icon = overall === "ALERT" ? "🚨" : overall === "WARN" ? "⚠️" : "✅";
+    const checkedTxt = diag.checked_at ? `Dernier contrôle : ${esc(diag.checked_at)}` : " Premier contrôle en cours…";
+    const snapTxt =
+      tr30.samples_count !== undefined
+        ? `Boîte noire SQLite : ${tr24.samples_count || 0} pts (24 h) · ${tr30.samples_count || 0} pts (30 j)`
+        : "";
+    banner.innerHTML = `
+      <div>
+        <strong>${icon} Bilan Déterministe Global : ${esc(overall)}</strong>
+        <span class="muted" style="margin-left:10px;">(${inv.ok_count || 0} OK · ${inv.warn_count || 0} Avert. · ${inv.alert_count || 0} Alerte)</span>
+      </div>
+      <div class="muted mono" style="font-size:0.79rem;">${checkedTxt}${snapTxt ? " · " + esc(snapTxt) : ""}</div>
+    `;
+  }
+
+  const invGrid = document.getElementById("diagInvariantsGrid");
+  if (invGrid) {
+    invGrid.innerHTML = (inv.checks || [])
+      .map(
+        (c) => `
+        <div class="invariant-card ${esc(c.status)}">
+          <div class="invariant-hdr">
+            <span>${esc(c.title)}</span>
+            <span class="inv-badge ${esc(c.status)}">${esc(c.status)}</span>
+          </div>
+          <div class="muted" style="font-size:0.81rem;">${esc(c.summary_fr)}</div>
+        </div>`
+      )
+      .join("");
+  }
+
+  // 2. Cartes Système "Esprit SixBack" : Hôte Serveur RPi 4 + Flotte des Tours ESP32-S3
+  const stack = document.getElementById("diagSystemCards");
+  if (stack) {
+    const cardsHtml = [];
+    const st = host.storage || {};
+    const thr = host.power_throttled || {};
+    const ram = host.ram || {};
+    const svc = host.service || {};
+
+    let pwrVal = "N/A (non-RPi)";
+    let pwrCls = "";
+    let pwrSub = "Sonde vcgencmd absente";
+    if (thr.available) {
+      if (thr.under_voltage_now) {
+        pwrVal = "SOUS-TENSION !";
+        pwrCls = "bad";
+        pwrSub = `throttled=${thr.raw_hex}`;
+      } else if (thr.under_voltage_occurred || thr.throttled_occurred) {
+        pwrVal = "Passée (boot)";
+        pwrCls = "warn";
+        pwrSub = `throttled=${thr.raw_hex}`;
+      } else {
+        pwrVal = "ok (5V stable)";
+        pwrCls = "good";
+        pwrSub = `throttled=${thr.raw_hex}`;
+      }
+    }
+
+    const tempC = host.cpu_temp_c;
+    const tempVal = tempC !== null && tempC !== undefined ? `${Number(tempC).toFixed(1)} °C` : "—";
+    const tempCls = tempC == null ? "" : tempC >= 75 ? "bad" : tempC >= 65 ? "warn" : "good";
+    const maxT24 = tr24.max_host_cpu_temp_c != null ? `pic 24h : ${tr24.max_host_cpu_temp_c} °C` : "SoC thermique";
+
+    const diskVal =
+      st.free_gb != null && st.total_gb != null ? `${st.free_gb} / ${st.total_gb} Go` : "—";
+    const diskCls = st.used_pct == null ? "" : st.used_pct >= 90 ? "bad" : st.used_pct >= 80 ? "warn" : "good";
+
+    const ramVal =
+      ram.available_mb != null && ram.total_mb != null
+        ? `${Math.round(ram.available_mb)} / ${Math.round(ram.total_mb)} Mo`
+        : "—";
+
+    cardsHtml.push(`
+      <div class="sixback-panel">
+        <div class="sixback-panel-hdr">
+          <div>
+            <strong>🖥️ Hôte Serveur &amp; Contrôleur — ${esc(host.model || "Serveur")}</strong>
+            <span class="muted mono" style="margin-left:8px;font-size:0.78rem;">${esc(host.os || "")} · Python ${esc(host.python || "")}</span>
+          </div>
+          <span class="state-pill MANAGED">Console v0.2.7 · PID ${esc(svc.pid ?? "—")}</span>
+        </div>
+        <div class="sixback-tiles">
+          <div class="sb-tile">
+            <span class="sb-tile-label">UPTIME SERVEUR / SERVICE</span>
+            <span class="sb-tile-val">${host.host_uptime_s != null ? formatDuration(host.host_uptime_s) : "—"}</span>
+            <span class="sb-tile-sub">démon Web : ${formatDuration(svc.uptime_s || 0)}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">TEMPÉRATURE CPU</span>
+            <span class="sb-tile-val ${tempCls}">${esc(tempVal)}</span>
+            <span class="sb-tile-sub">${esc(maxT24)}${host.load_1m != null ? ` · load ${host.load_1m}` : ""}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">ALIMENTATION RPI</span>
+            <span class="sb-tile-val ${pwrCls}">${esc(pwrVal)}</span>
+            <span class="sb-tile-sub">${esc(pwrSub)}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">RAM DISPONIBLE</span>
+            <span class="sb-tile-val">${esc(ramVal)}</span>
+            <span class="sb-tile-sub">${ram.used_pct != null ? `${ram.used_pct}% utilisé` : "Mémoire système"}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">STOCKAGE LIBRE (SSD)</span>
+            <span class="sb-tile-val ${diskCls}">${esc(diskVal)}</span>
+            <span class="sb-tile-sub">${st.used_pct != null ? `${st.used_pct}% occupé` : "Volume local"}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">BASES SQLITE (WAL)</span>
+            <span class="sb-tile-val">${st.sem_network_db_kb != null ? `${(st.sem_network_db_kb / 1024).toFixed(2)} Mo` : "—"}</span>
+            <span class="sb-tile-sub">Domoticz : ${st.domoticz_db_kb != null ? `${(st.domoticz_db_kb / 1024).toFixed(2)} Mo` : "distante"}</span>
+          </div>
+          <div class="sb-tile">
+            <span class="sb-tile-label">BUS MQTT CONTRÔLEUR</span>
+            <span class="sb-tile-val ${svc.mqtt_connected ? "good" : "bad"}">${svc.mqtt_connected ? "connecté" : "hors ligne"}</span>
+            <span class="sb-tile-sub">coupures depuis boot : ${svc.mqtt_disconnects ?? 0}</span>
+          </div>
+        </div>
+      </div>
+    `);
+
+    for (const t of appState.towers || []) {
+      const h = t.health || {};
+      const bt = h.boot || {};
+      const hp = h.heap || {};
+      const nt = h.net || {};
+      const gt = h.gatt || {};
+      const cfg = t.config_current || {};
+      const tel = t.telemetry || {};
+      const hasV026 = Boolean(h.heap);
+
+      const fw = h.fw_version || cfg.fw_version || "pré-0.2.3";
+      const part = h.ota_partition || cfg.ota_partition || "app";
+      const upS = h.uptime_s ?? tel.uptime_s ?? 0;
+
+      const freeKb = hp.free_b != null ? (hp.free_b / 1024).toFixed(1) : tel.free_heap_b != null ? (tel.free_heap_b / 1024).toFixed(1) : null;
+      const minKb = hp.min_free_b != null ? (hp.min_free_b / 1024).toFixed(1) : null;
+      const largestKb = hp.largest_block_b != null ? (hp.largest_block_b / 1024).toFixed(1) : null;
+      const fragPct = hp.frag_pct != null ? Number(hp.frag_pct).toFixed(1) : null;
+      const stackMinKb = hp.stack_min_free_b != null ? (hp.stack_min_free_b / 1024).toFixed(1) : null;
+      const psFreeKb = hp.psram_free_b != null ? Math.round(hp.psram_free_b / 1024) : null;
+      const psTotKb = hp.psram_total_b != null ? Math.round(hp.psram_total_b / 1024) : null;
+
+      const heapCls = minKb == null ? "" : Number(minKb) < 35 ? "bad" : Number(minKb) < 50 ? "warn" : "good";
+      const fragCls = largestKb == null ? "" : Number(largestKb) < 22 ? "bad" : Number(largestKb) < 35 ? "warn" : "good";
+      const stackCls = stackMinKb == null ? "" : Number(stackMinKb) < 1.5 ? "bad" : Number(stackMinKb) < 3.0 ? "warn" : "good";
+      const crashes = bt.crash_count ?? null;
+      const crashCls = crashes == null ? "" : crashes > 0 ? "warn" : "good";
+      const wRssi = nt.wifi_rssi ?? tel.wifi_rssi ?? null;
+      const rssiCls = wRssi == null ? "" : wRssi < -82 ? "warn" : "good";
+
+      cardsHtml.push(`
+        <div class="sixback-panel">
+          <div class="sixback-panel-hdr">
+            <div>
+              <strong>🗼 ${esc(t.friendly_name)}</strong>
+              <span class="muted mono" style="margin-left:8px;font-size:0.78rem;">${esc(t.tower_uid)} · IP ${esc(cfg.ip || "—")}</span>
+            </div>
+            <span class="state-pill ${t.status === "online" ? "MANAGED" : "IGNORED"}">
+              ${t.status === "online" ? "🟢 En ligne" : "🔴 Hors ligne"} · v${esc(fw)} (${esc(part)})
+            </span>
+          </div>
+          ${
+            !hasV026 && t.status === "online"
+              ? `<div class="info-callout" style="margin-bottom:10px;">ℹ️ Cette Tour tourne en <code>v${esc(fw)}</code> : poussez la mise à jour OTA <strong>v0.2.6</strong> pour activer les compteurs NVS boot/crash, plancher Heap, fragmentation SRAM et sondes GATT.</div>`
+              : ""
+          }
+          <div class="sixback-tiles">
+            <div class="sb-tile">
+              <span class="sb-tile-label">UPTIME &amp; HORLOGE NTP</span>
+              <span class="sb-tile-val">${formatDuration(upS)}</span>
+              <span class="sb-tile-sub">${h.ntp_synced === false ? "⚠️ NTP non sync" : h.ntp_synced === true ? "✅ NTP monotone OK" : "Pool : " + (t.assigned_count || 0) + " prise(s)"}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">FREE HEAP (SRAM)</span>
+              <span class="sb-tile-val ${heapCls}">${freeKb != null ? `${freeKb} KB` : "—"}${minKb != null ? ` (min ${minKb})` : ""}</span>
+              <span class="sb-tile-sub">${tr30.min_heap_kb_by_tower?.[t.tower_uid] != null ? `plancher 30j : ${tr30.min_heap_kb_by_tower[t.tower_uid]} KB` : "SRAM interne DMA"}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">PLUS GROS BLOC SRAM</span>
+              <span class="sb-tile-val ${fragCls}">${largestKb != null ? `${largestKb} KB` : "—"}</span>
+              <span class="sb-tile-sub">${fragPct != null ? `écart bi-banc : ${fragPct} %` : "att. v0.2.7"}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">MARGE PILE LOOPTASK</span>
+              <span class="sb-tile-val ${stackCls}">${stackMinKb != null ? `${stackMinKb} KB libres` : "—"}</span>
+              <span class="sb-tile-sub">${stackMinKb != null ? "plancher FreeRTOS (sur 16 KB)" : "att. OTA v0.2.7"}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">PSRAM OPI LIBRE</span>
+              <span class="sb-tile-val">${psFreeKb != null && psTotKb ? `${psFreeKb} / ${psTotKb} KB` : "—"}</span>
+              <span class="sb-tile-sub">ESP32-S3 8 Mo OPI</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">LAST RESET &amp; BOOT #</span>
+              <span class="sb-tile-val">${esc(bt.last_reset || "—")} ${bt.boot_count != null ? `(#${bt.boot_count})` : ""}</span>
+              <span class="sb-tile-sub">dernier crash : ${esc(bt.last_crash || "NONE")}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">CRASHES NVS</span>
+              <span class="sb-tile-val ${crashCls}">${crashes != null ? crashes : "—"}</span>
+              <span class="sb-tile-sub">PANIC / WDT / BROWNOUT</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">WI-FI &amp; RECONNEXIONS</span>
+              <span class="sb-tile-val ${rssiCls}">${wRssi != null ? `${wRssi} dBm` : "—"}</span>
+              <span class="sb-tile-sub">${esc(nt.wifi_ssid || cfg.active_wifi_ssid || "—")} · Wi-Fi:${nt.wifi_disconnects ?? "—"} / MQTT:${nt.mqtt_disconnects ?? "—"}</span>
+            </div>
+            <div class="sb-tile">
+              <span class="sb-tile-label">SESSIONS GATT TOUR</span>
+              <span class="sb-tile-val ${gt.fail_total > 0 ? "warn" : "good"}">${gt.ok_total != null ? `${gt.ok_total} OK / ${gt.fail_total} KO` : `${tel.gatt_sessions ?? 0} sess.`}</span>
+              <span class="sb-tile-sub">silences évités : ${gt.skipped_silent ?? tel.skipped_silent ?? 0}</span>
+            </div>
+          </div>
+        </div>
+      `);
+    }
+    stack.innerHTML = cardsHtml.join("");
+  }
+
+  // 3. Tableau croisé Prises Gérées : Parité Domoticz + Qualité GATT (Niveau 1 + Niveau 2 conditionnel)
+  const headEl = document.getElementById("diagPlugsHead");
+  const bodyEl = document.getElementById("diagPlugsBody");
+  if (headEl && bodyEl) {
+    headEl.innerHTML = `
+      <tr>
+        <th>Prise Gérée</th>
+        <th>Tour Porteuse</th>
+        <th>Idx Domoticz</th>
+        <th>Index Tour</th>
+        <th>Index Domoticz</th>
+        <th>Écart</th>
+        <th>Équation Jour (00h + Conso)</th>
+        <th>Dernier Point Domoticz</th>
+        <th>GATT (OK / KO)</th>
+        ${
+          l2Active
+            ? `<th>🔬 Échecs (Conn/Auth/Cmd)</th>
+               <th>🔬 Durée GATT (Dern/Moy/Max)</th>
+               <th>🔬 Zone Grise / B2 / Saut</th>
+               <th>🔬 Dérive RTC Prise</th>`
+            : ""
+        }
+        <th>Verdict</th>
+      </tr>
+    `;
+
+    const domByPlug = {};
+    for (const it of dom.items || []) {
+      domByPlug[it.plug_uid] = it;
+    }
+    const l1ByPlug = {};
+    const l2ByPlug = {};
+    for (const t of appState.towers || []) {
+      for (const p1 of t.health?.plugs_l1 || []) {
+        l1ByPlug[p1.uid] = p1;
+      }
+      for (const p2 of t.health?.plugs_l2 || []) {
+        l2ByPlug[p2.uid] = p2;
+      }
+    }
+
+    const managedPlugs = (appState.plugs || []).filter((p) => p.admin_state === "MANAGED");
+    if (managedPlugs.length === 0) {
+      bodyEl.innerHTML = `<tr><td colspan="${l2Active ? 14 : 10}" class="muted">Aucune prise actuellement à l'état Gérée (MANAGED).</td></tr>`;
+    } else {
+      bodyEl.innerHTML = managedPlugs
+        .map((p) => {
+          const d = domByPlug[p.plug_uid] || null;
+          const l1 = l1ByPlug[p.plug_uid] || null;
+          const l2 = l2ByPlug[p.plug_uid] || null;
+          const tourWh = d?.tour_wh ?? p.live_telemetry?.energy_wh ?? null;
+          const domWh = d?.domoticz_wh ?? null;
+          const deltaWh = d?.delta_wh ?? null;
+
+          const tourStr = tourWh != null ? `${(tourWh / 1000).toFixed(3)} kWh` : "—";
+          const domStr = domWh != null ? `${(domWh / 1000).toFixed(3)} kWh` : dom.available ? "Absent" : "N/A (distant)";
+          const deltaStr =
+            deltaWh != null ? `${deltaWh > 0 ? "+" : ""}${deltaWh} Wh` : "—";
+          const eqStr =
+            d && d.today_start_wh != null && d.today_usage_wh != null
+              ? `${(d.today_start_wh / 1000).toFixed(3)} + ${(d.today_usage_wh / 1000).toFixed(3)} kWh (${d.today_points} pts)`
+              : "—";
+          const ageStr =
+            d && d.last_update_age_s != null ? `il y a ${formatDuration(d.last_update_age_s)}` : "—";
+
+          let gattStr = "—";
+          if (l1) {
+            const tot = l1.ok + l1.fail;
+            const rate = tot > 0 ? `${((100 * l1.ok) / tot).toFixed(0)}%` : "100%";
+            gattStr = `${l1.ok} / ${l1.fail} (${rate})`;
+          }
+
+          let verdictCls = "MANAGED";
+          let verdictTxt = "✅ Synchro";
+          if (d) {
+            if (d.status === "DRIFT") {
+              verdictCls = "";
+              verdictTxt = `🚨 Écart`;
+            } else if (d.status === "TIMEOUT") {
+              verdictCls = "DISCOVERED";
+              verdictTxt = `⚠️ Muet`;
+            } else if (d.status === "MISSING") {
+              verdictCls = "IGNORED";
+              verdictTxt = `⚪ Non créé`;
+            }
+          } else if (!dom.available) {
+            verdictCls = "IGNORED";
+            verdictTxt = "DB distante";
+          }
+
+          const l2Cols = l2Active
+            ? `<td class="mono">${l2 ? `${l2.fail_conn} / ${l2.fail_auth} / ${l2.fail_cmd}` : "—"}</td>
+               <td class="mono">${l2 ? `${l2.last_ms} / ${l2.avg_ms} / ${l2.max_ms} ms` : "—"}</td>
+               <td class="mono">${l2 ? `ZG:${l2.grey_defers} · B2:${l2.b2_catchups} · Δmax:${l2.max_delta_wh}Wh` : "—"}</td>
+               <td class="mono">${l2 && l2.drift_s !== null && l2.drift_s !== undefined ? `${l2.drift_s > 0 ? "+" : ""}${l2.drift_s}s` : "—"}</td>`
+            : "";
+
+          return `
+            <tr>
+              <td><strong>${esc(p.friendly_name)}</strong><div class="muted mono" style="font-size:0.75rem;">${esc(p.mac)} · HW ${esc(p.hw)}</div></td>
+              <td>${esc(towerNameByUid(p.assigned_tower_uid))}</td>
+              <td class="mono">${d?.idx != null ? `#${d.idx}` : "—"}</td>
+              <td class="mono">${esc(tourStr)}</td>
+              <td class="mono">${esc(domStr)}</td>
+              <td class="mono" style="font-weight:700;color:${deltaWh && Math.abs(deltaWh) > (obsPol.domoticz_wh_tolerance || 15) ? "#f87171" : "#4ade80"};">${esc(deltaStr)}</td>
+              <td class="mono" style="font-size:0.8rem;">${esc(eqStr)}</td>
+              <td style="font-size:0.8rem;">${esc(ageStr)}</td>
+              <td class="mono">${esc(gattStr)}</td>
+              ${l2Cols}
+              <td><span class="state-pill ${verdictCls}" title="${esc(d?.note_fr || "")}">${esc(verdictTxt)}</span></td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+  }
+}
+
+async function fetchAndShowRawDiagJson() {
+  const pre = document.getElementById("rawDiagPre");
+  if (!pre) return;
+  pre.textContent = "Chargement de /api/diagnostics/bundle…";
+  try {
+    const resp = await fetch("/api/diagnostics/bundle");
+    const data = await resp.json();
+    pre.textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    pre.textContent = `Erreur : ${err.message}`;
+  }
+}
+
 /* ---------------- GESTION GLOBALE & ÉVÉNEMENTS ---------------- */
 function applySnapshot(snap) {
   appState = snap;
@@ -957,6 +1387,7 @@ function applySnapshot(snap) {
   renderRecommendations();
   renderSecurityPinStatus();
   populatePolicyFormIfClean();
+  renderHealthAndDiagnostics();
   if (currentEditingPlugUid) {
     const curP = appState.plugs.find((x) => x.plug_uid === currentEditingPlugUid);
     if (curP) renderModalLiveHardwareBox(curP);
@@ -1380,6 +1811,103 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("auditPillarFilter").addEventListener("change", loadAuditEvents);
   document.getElementById("btnRefreshAudit").addEventListener("click", loadAuditEvents);
+
+  // Onglet Santé & Sondes (BKL-013)
+  const obsForm = document.getElementById("obsPolicyForm");
+  obsForm?.addEventListener("input", () => {
+    obsFormDirty = true;
+  });
+  obsForm?.addEventListener("change", () => {
+    obsFormDirty = true;
+  });
+  obsForm?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      await apiPost("/api/policies/observability", {
+        check_period_min: Number(document.getElementById("obsCheckPeriodMin").value),
+        domoticz_wh_tolerance: Number(document.getElementById("obsDomoticzTolWh").value),
+        gatt_warn_fail_pct: Number(document.getElementById("obsGattWarnPct").value),
+        learning_mode: document.getElementById("obsLearningMode").value,
+        learning_scope: document.getElementById("obsLearningScope").value,
+      });
+      obsFormDirty = false;
+      showToast("Paramètres d'observabilité appliqués sur MQTT Retained et poussés aux Tours.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnDiagCheckNow")?.addEventListener("click", async () => {
+    try {
+      await apiPost("/api/diagnostics/check-now");
+      showToast("Contrôle complet (Tours + RPi 4 + SQLite Domoticz) exécuté et historisé.");
+      if (document.getElementById("rawDiagDrawer")?.hasAttribute("open")) {
+        fetchAndShowRawDiagJson();
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnDiagClearCrashes")?.addEventListener("click", async () => {
+    if (!confirm("Acquitter et remettre à zéro le compteur historique de crashs NVS sur toutes les Tours en ligne ?")) {
+      return;
+    }
+    try {
+      const res = await apiPost("/api/diagnostics/clear-crashes", { tower_uid: "all" });
+      showToast(`Compteurs de crashs NVS remis à zéro sur ${(res.towers_notified || []).length} Tour(s).`);
+      setTimeout(() => apiPost("/api/diagnostics/check-now").catch(() => {}), 1200);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnDiagResetL2")?.addEventListener("click", async () => {
+    if (!confirm("Remettre à zéro les compteurs volatils de sessions GATT sur toutes les Tours en ligne pour démarrer une mesure fraîche ?")) {
+      return;
+    }
+    try {
+      const res = await apiPost("/api/diagnostics/reset-l2", { tower_uid: "all" });
+      showToast(`Compteurs GATT remis à zéro sur ${(res.towers_notified || []).length} Tour(s).`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnDiagDownloadJson")?.addEventListener("click", async () => {
+    try {
+      const resp = await fetch("/api/diagnostics/bundle");
+      if (!resp.ok) throw new Error(`Erreur HTTP ${resp.status}`);
+      const data = await resp.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `sem6000_diagnostics_${ts}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast("Bundle diagnostic JSON téléchargé.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("rawDiagDrawer")?.addEventListener("toggle", (ev) => {
+    if (ev.target.open) {
+      fetchAndShowRawDiagJson();
+    }
+  });
+  document.getElementById("btnRefreshRawJson")?.addEventListener("click", fetchAndShowRawDiagJson);
+  document.getElementById("btnCopyRawJson")?.addEventListener("click", async () => {
+    const txt = document.getElementById("rawDiagPre")?.textContent || "";
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("JSON brut copié dans le presse-papiers.");
+    } catch (err) {
+      showToast("Impossible de copier automatiquement.", true);
+    }
+  });
 
   // Formulaire Sécurité Code PIN 32 bits du Parc
   const pinInput = document.getElementById("parkPinInput");

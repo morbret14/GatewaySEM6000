@@ -33,7 +33,8 @@ Ce document constitue la **mémoire vivante et horodatée des idées, scénarios
 | **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IDÉE / RÉFLEXION` | 2026-12-09 |
 | **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `IMPLÉMENTÉE (Jalons 1–3 en Prod RPi4, v0.2.5)` | 2026-12-15 |
 | **[BKL-011](#bkl-011--import-rétroactif-des-historiques-excel-historiques-dans-domoticz-sqlite)** | Import rétroactif des historiques mensuels Excel dans la base SQLite de Domoticz | Historique & Métrologie | `IDÉE EN MATURATION` | 2026-12-16 |
-| **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `IDÉE / RÉFLEXION` | 2026-12-23 |
+| **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `ANALYSÉE (PRÊTE À CODER)` | 2026-12-23 |
+| **[BKL-013](#bkl-013--observabilité-système-sondes-déterministes-réconciliation-domoticz--bundle-diagnostic-json)** | Observabilité complète, Sondes déterministes (Tours + GATT + RPi 4), Réconciliateur Domoticz & Bundle Diagnostic JSON | Observabilité, Fiabilité & Qualité | `IMPLÉMENTÉE & INTÉGRÉE SSOT (v0.2.7)` | 2026-12-24 |
 
 ---
 
@@ -324,14 +325,53 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
   * Fait avéré sur `Domoticz v2026.3 (build 18349)` lors de l'incident *Théoule* (`Idx=89`) du `2026-12-23` : les capeurs `MQTT Auto-Discovery` déclarés en `"state_class": "total_increasing"` interprètent toute **diminution** d'index reçue à chaud sur MQTT comme une remise à zéro matérielle du compteur et **additionnent** la nouvelle valeur au précédent maximum (`Max_précédent + Nouvel_index`), provoquant un rebond catastrophique.
 
 #### Points à Arbitrer & Consolider
-1. **Politique sur une demande de baisse d'index dans `🎯 Maintenance Compteur` :**
-   * *Mécanisme A — « Gel monotone jusqu'à rattrapage » (à chaud, sans toucher à Domoticz) :* Si l'écart excédentaire $\Delta E = E_{\text{affiché}} - E_{\text{réel}}$ est modéré au regard de la consommation habituelle du poste, maintenir figé l'index publié vers Domoticz à $E_{\text{affiché}}$ tandis que l'index réel interne rattrape progressivement cette dette au fil des Wh réellement consommés. **Limite métier identifiée à cadrer :** où placer la frontière du « trop grand écart » (ex. sur une prise faiblement sollicitée où résorber `1,3 kWh` prendrait des mois et fausserait à `0 Wh` toutes les journées intermédiaires) ?
-   * *Mécanisme B — Garde-fou Console Web + Réparation SQLite Offline (`repair_theoule_domoticz.py`) :* Pour les écarts importants ou les corrections immédiates, bloquer toute baisse directe à chaud non confirmée et guider vers la séquence propre `stop domoticz` -> recalage -> nettoyage chirurgical SQLite -> `start domoticz`.
-2. **Arrêt rapide de `sem6000-web` malgré les connexions SSE ouvertes :**
+1. **Politique sur une demande de baisse d'index dans `🎯 Maintenance Compteur` (Approche retenue pour implémentation) :**
+   * *Règle d'arbitrage par délai max (`24 h` / `48 h` / `72 h` au choix de l'admin) :* Lors d'une demande de baisse d'index, la Console Web calcule l'écart $\Delta E$ et estime le temps de rattrapage d'après la consommation récente du poste.
+   * *Si $\text{temps estimé} \le \text{seuil choisi}$ — « Gel monotone à chaud » :* La Tour descend son index réel interne `perpetual_wh` à la vraie valeur (qui continue de compter en silence), mais maintient un plafond gelé `domoticz_floor_wh` publié à chaque cycle sur MQTT (`state/energy_kwh`) pour garder le capteur Domoticz vert (pas de *Sensor Timeout*) sans faire bouger son compteur jusqu'à résorption complète de la dette.
+   * *Si $\text{temps estimé} > \text{seuil choisi}$ — « Mode Script SQLite » :* Blocage de la baisse à chaud et bascule vers la séquence propre `stop domoticz` -> recalage -> `repair_theoule_domoticz.py` -> `start domoticz`.
+2. **Pause Maintenance GATT ciblée par prise (évolution proposée) :**
+   * Pouvoir mettre en pause GATT (15 min) **une seule prise** au lieu de toute la Tour (les autres prises continuent leur télémétrie normale), avec passage automatique du PIN de cette prise à `0000` pendant la pause puis reverrouillage en `PIN32` à l'expiration.
+3. **Arrêt rapide de `sem6000-web` malgré les connexions SSE ouvertes :**
    * Ajouter `--timeout-graceful-shutdown 2` à `uvicorn` dans `webapp/deploy/install_rpi4.sh` afin qu'un `sudo systemctl restart sem6000-web` n'attende pas les `90 s` de `TimeoutStopSec` lorsqu'un navigateur maintient `/api/events` ouvert.
-3. **Sécurité Réseau Complémentaire sur Raspberry Pi 4 :**
+4. **Sécurité Réseau Complémentaire sur Raspberry Pi 4 :**
    * Terminaison **HTTPS** locale par reverse-proxy léger (`Caddy` ou `Nginx` avec certificat auto-signé / CA locale) devant `127.0.0.1:8090` pour chiffrer l'en-tête HTTP Basic sur le Wi-Fi local.
    * Durcissement **Mosquitto** par authentification dédiée et **ACL** (`sem6000/towers/<uid>/...` en écriture restreinte aux Tours, `sem6000/decisions/...` et `cmd/...` réservés au contrôleur Web).
+
+---
+
+### BKL-013 — Observabilité Système, Sondes Déterministes, Réconciliation Domoticz & Bundle Diagnostic JSON
+
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT` *(Livré et validé en production le `2026-12-29` dans `ManagedSEM6000 v0.2.5`, `SEMControlTower v0.3.3`, `SEMTowerMqttNode v0.2.6/v0.2.7` & `Console Web v0.2.7` sur les 3 Tours et les 10 prises SEM6000 : a immédiatement débusqué et résolu le dépassement de pile `loopTask` de 8 Ko lors des rafales initiales `MQTT Retained`, désormais stabilisé avec `12,7 Ko` de marge libre sur pile `16 Ko`, et confirmé la parité SQLite Domoticz via `/dev/shm` + `CAP_DAC_READ_SEARCH` à `6 OK / 0 WARN / 0 ALERT`)*
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-24`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.4` | `SEMControlTower v0.3.2` | `SEMTowerMqttNode v0.2.5` | `Console Web v0.2.5`.
+  * Parc en production : **3 Tours ESP32-S3** déployées + démon `sem6000-web` (`systemd`) et `Domoticz v2026.3 (build 18349)` sur **Raspberry Pi 4**.
+  * Philosophie inspirée de la vue *System / Raw API* de *SixBack* (ESP32-S3), adaptée aux exigences métrologiques et radio BLE/GATT de `GatewaySEM6000`.
+
+#### 1. Objectif Métier & Ingénierie
+Substituer à la vérification visuelle ponctuelle un **système de sondes objectives, d'invariants déterministes et d'historisation légère** couvrant l'intégralité de la chaîne (**Tours ESP32-S3 $\rightarrow$ Sessions BLE GATT $\rightarrow$ Bus MQTT $\rightarrow$ Hôte RPi 4 $\rightarrow$ Base SQLite Domoticz**), interrogeable à tout instant via une interface synthétique et un **bundle JSON brut unique** pour audit assisté régulier.
+
+#### 2. Périmètre Retenu des 4 Familles de Sondes
+1. **Sondes Firmware ESP32-S3 (« Boîte Noire » Matérielle & Système — par Tour, zéro `Arduino String`) :**
+   * **Boot & Stabilité (`NVS`, 1 écriture au démarrage) :** `boot_count`, `crash_count` (incrémenté si `esp_reset_reason()` anormal : `PANIC`, `TASK_WDT`, `INT_WDT`, `BROWNOUT`), `last_reset_reason`, `last_crash_reason`.
+   * **Santé Mémoire & Anti-Fragmentation :** `heap_free_b`, `heap_min_free_b` (plancher historique atteint depuis le boot), `heap_largest_block_b` (`heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)` -> calcul du taux de fragmentation SRAM), `psram_free_b`.
+   * **Continuité Réseau :** `wifi_disconnects`, `mqtt_disconnects`, statut de synchronisation `NTP`.
+2. **Sondes Radio BLE GATT & Déterminisme Couche 2 (par Prise gérée + agrégat Tour) :**
+   * **Fiabilité réelle des sessions GATT :** `gatt_ok`, `gatt_fail_connect`, `gatt_fail_auth`, `gatt_fail_cmd`, `consec_failures` (indispensable pour qualifier objectivement les liaisons limites à `-90..-95 dBm`).
+   * **Coût d'occupation radio :** durées de session `last_dur_ms`, `avg_dur_ms`, `max_dur_ms`.
+   * **Traçabilité algorithmique :** compteur de reports `ZONE_GRISE` (protection des bascules d'heure pile), compteur de rattrapages post-absence `RÉGIME B2`, et `max_single_delta_wh` (plus grand incrément unitaire observé sur un cycle).
+3. **Sondes Hôte Raspberry Pi 4 & Démon `sem6000-web` :**
+   * Température SoC (°C), registre matériel d'alimentation/throttling (`vcgencmd get_throttled` : détection de sous-tension présente ou passée), espace disque libre SD, RAM libre, taille de `sem_network.db` et `domoticz.db`, uptime du service Python et reconnexions Mosquitto.
+4. **Sonde de Réconciliation Croisée `Tours <-> MQTT <-> Domoticz SQLite` :**
+   * Lecture périodique (toutes les 30 min + à la demande) **strictement en mode `ro` (read-only)** de `domoticz.db` sur le RPi 4 pour chaque prise `MANAGED` :
+     * Présence de l'`Idx` Domoticz et fraîcheur de `LastUpdate` (détection proactive de tout *Sensor Timeout* rouge),
+     * Parité d'index `|CounterWh_Domoticz - PerpetualWh_Tour| <= tolérance`,
+     * Cohérence mathématique de la journée en cours (`Min_00h00 + Usage_Jour == Counter_Actuel`).
+
+#### 3. Historisation Sobre, Moteur d'Invariants & Export Diagnostic
+* **Historisation horaire légère (`health_snapshots` dans `sem_network.db`) :** 1 point consolidé par heure, rétention 90 jours (< 2 Mo sur disque, préservation maximale de la carte SD).
+* **Moteur d'Invariants (`OK` / `WARN` / `ALERT`) :** évaluation automatique de règles explicites (*Zéro crash inattendu*, *Zéro dérive/fragmentation Heap*, *Taux succès GATT*, *Santé thermique/alim RPi 4*, *Parité exacte des compteurs Domoticz*).
+* **Vue Console Web `🩺 Santé & Sondes` + Endpoint `/api/diagnostics/bundle` (`▶ Show raw JSON`) + Script local `tools\fetch_diag.ps1` :** permet en 1 clic ou 1 commande de rapatrier l'état complet et l'historique de santé du système pour analyse approfondie en session.
+
 
 
 

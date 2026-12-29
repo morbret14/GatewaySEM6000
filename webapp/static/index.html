@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.5" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.7" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-icon">🗼</span>
       <div>
-        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.5</span></h1>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.7</span></h1>
         <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
       </div>
     </div>
@@ -49,6 +49,7 @@
     <button class="tab-btn" data-tab="tab-towers">🗼 Flotte des Tours &amp; Paramétrage</button>
     <button class="tab-btn" data-tab="tab-governance">🧭 Recommandations <span id="recTabCount" class="badge-count hidden">0</span></button>
     <button class="tab-btn" data-tab="tab-policies">⚖️ Politiques &amp; Journal d'Audit</button>
+    <button class="tab-btn" data-tab="tab-health">🩺 Santé &amp; Sondes <span id="healthTabBadge" class="badge-count hidden">!</span></button>
   </nav>
 
   <main class="container">
@@ -257,6 +258,100 @@
         </div>
       </div>
     </section>
+
+    <!-- ONGLET 5 : OBSERVABILITÉ SYSTÈME, SONDES DÉTERMINISTES & RÉCONCILIATION DOMOTICZ (BKL-013) -->
+    <section id="tab-health" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Observabilité Système, Sondes Déterministes &amp; Réconciliation Domoticz</h2>
+          <p class="muted">
+            <strong>Niveau 1 (Surveillance permanente)</strong> : boîte noire NVS ESP32, fragmentation SRAM, santé RPi 4 / SSD et parité SQLite Domoticz vérifiées automatiquement. <strong>Niveau 2 (Apprentissage à TTL)</strong> : autopsie fine des sessions GATT et horloges internes.
+          </p>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" id="btnDiagCheckNow" class="btn btn-primary">🔄 Vérifier maintenant</button>
+          <button type="button" id="btnDiagClearCrashes" class="btn btn-secondary" title="Acquitte et remet à zéro le compteur historique de crashs NVS sur les Tours en ligne">🧽 RAZ Crashs NVS</button>
+          <button type="button" id="btnDiagResetL2" class="btn btn-secondary" title="Remet à zéro les compteurs volatils de sessions GATT sur les Tours en ligne pour démarrer une mesure neuve">🧹 RAZ compteurs GATT</button>
+          <button type="button" id="btnDiagDownloadJson" class="btn btn-secondary">📥 Exporter Bundle JSON</button>
+        </div>
+      </div>
+
+      <!-- 1. Bandeau des 6 Invariants Déterministes -->
+      <div id="diagSummaryBanner" class="diag-summary-banner"></div>
+      <div id="diagInvariantsGrid" class="invariants-grid"></div>
+
+      <!-- 2. Réglages Minimalistes d'Observabilité (4 paramètres) -->
+      <div class="card" style="margin-bottom:16px;">
+        <div class="obs-form-hdr">
+          <div>
+            <h3>⚙️ Paramétrage Sobre des Sondes (<code>sem6000/policies/observability</code>)</h3>
+            <p class="muted">4 réglages uniques couvrant la surveillance permanente Niveau 1 et l'activation temporaire (auto-expirante) des sondes d'apprentissage Niveau 2.</p>
+          </div>
+          <span id="obsLearningStatusPill" class="state-pill DISCOVERED">Niveau 2 : OFF</span>
+        </div>
+        <form id="obsPolicyForm" class="obs-tuning-grid">
+          <label>1. Cadence contrôle &amp; boîte noire SQLite (Niv. 1)
+            <select id="obsCheckPeriodMin">
+              <option value="5">Toutes les 5 min (recommandé)</option>
+              <option value="15">Toutes les 15 min</option>
+              <option value="30">Toutes les 30 min</option>
+              <option value="60">Toutes les 60 min</option>
+            </select>
+          </label>
+          <label>2. Tolérance d'écart index Domoticz (Wh)
+            <input type="number" id="obsDomoticzTolWh" min="2" max="500" step="1" value="15" required />
+          </label>
+          <label>3. Seuil d'avertissement échecs GATT (%)
+            <input type="number" id="obsGattWarnPct" min="2" max="80" step="1" value="15" required />
+          </label>
+          <label>4a. Sondes Niveau 2 (Débogage / Apprentissage)
+            <select id="obsLearningMode">
+              <option value="OFF">OFF — Surveillance sobre Niveau 1</option>
+              <option value="TTL_24H">Actif 24 heures (auto-extinction)</option>
+              <option value="TTL_7D">Actif 7 jours (auto-extinction)</option>
+              <option value="PERMANENT">Actif en continu (sans expiration)</option>
+            </select>
+          </label>
+          <label>4b. Périmètre ciblé Niveau 2
+            <select id="obsLearningScope">
+              <option value="all">Tout le parc (toutes Tours &amp; Prises)</option>
+            </select>
+          </label>
+          <div class="obs-save-cell">
+            <button type="submit" class="btn btn-primary">💾 Appliquer aux Sondes</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- 3. Cartes Système (Hôte Raspberry Pi 4 + Tours ESP32-S3 — esprit SixBack) -->
+      <div id="diagSystemCards" class="diag-system-stack"></div>
+
+      <!-- 4. Tableau de Réconciliation Métrologique Domoticz & Fiabilité GATT par Prise Gérée -->
+      <div class="card" style="margin-top:16px;">
+        <h3 id="diagPlugsTableTitle">🔍 Parité Métrologique Tours ↔ Domoticz &amp; Qualité GATT par Prise Gérée</h3>
+        <p class="muted" style="margin-bottom:10px;">
+          Vérification directe en lecture seule (<code>?mode=ro</code>) de <code>domoticz.db</code> croisée avec la télémétrie des Tours. Les colonnes d'autopsie Niveau 2 s'affichent automatiquement lorsqu'une fenêtre d'apprentissage est active.
+        </p>
+        <div class="table-wrapper">
+          <table class="matrix-table" id="diagPlugsTable">
+            <thead id="diagPlugsHead"></thead>
+            <tbody id="diagPlugsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 5. Raw Diagnostic API JSON (à la demande) -->
+      <details id="rawDiagDrawer" class="wifi-drawer" style="margin-top:16px;">
+        <summary>▶ Show raw diagnostic API (Bundle JSON complet auto-porteur)</summary>
+        <div style="margin-top:10px;">
+          <div class="mode-btn-bar">
+            <button type="button" id="btnRefreshRawJson" class="btn btn-secondary btn-sm">↻ Actualiser le JSON brut</button>
+            <button type="button" id="btnCopyRawJson" class="btn btn-secondary btn-sm">📋 Copier dans le presse-papiers</button>
+          </div>
+          <pre id="rawDiagPre" class="raw-json-pre">Cliquez sur « Actualiser le JSON brut » ou ouvrez ce tiroir pour charger /api/diagnostics/bundle…</pre>
+        </div>
+      </details>
+    </section>
   </main>
 
   <!-- TIROIR MODAL : FICHE PRISE, AFFECTATION EXPLICABLE & RÉGLAGES MATÉRIELS SEM6000 -->
@@ -399,6 +494,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=0.2.5"></script>
+  <script src="/static/app.js?v=0.2.7"></script>
 </body>
 </html>

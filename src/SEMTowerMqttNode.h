@@ -22,10 +22,10 @@
  *   - Zéro allocation dynamique dans tick(), notifyTowerEvent() ni dans le callback MQTT.
  *   - File circulaire protégée par portMUX_TYPE (RAII en SRAM interne) entre la tâche MQTT ESP-IDF et loop().
  *
- * @version 0.2.5
+ * @version 0.2.7
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
- * @requires SEMControlTower >= v0.3.2 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302)
+ * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
+ * @requires SEMControlTower >= v0.3.3 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303)
  */
 
 #ifndef SEM_TOWER_MQTT_NODE_H
@@ -37,11 +37,11 @@
 #include <esp_idf_version.h>
 #include "SEMControlTower.h"
 
-static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000302,
-              "SEMTowerMqttNode v0.2.5 requiert SEMControlTower >= v0.3.2");
+static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303,
+              "SEMTowerMqttNode v0.2.7 requiert SEMControlTower >= v0.3.3");
 
-#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.5"
-#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000205
+#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.7"
+#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000207
 
 struct SEMTowerBootstrapSeed {
     const char* wifiPrimarySsid;
@@ -112,6 +112,7 @@ private:
     static const size_t   RX_PAYLOAD_MAX_LEN          = 1280;
     static const size_t   MAX_PLUG_CACHE_ENTRIES      = 16;
     static const uint32_t TELEMETRY_PUBLISH_PERIOD_MS = 20000UL;
+    static const uint32_t HEALTH_PUBLISH_PERIOD_MS    = 60000UL;
     static const uint32_t WIFI_RECHECK_PERIOD_MS      = 15000UL;
 
     struct RxMqttMessage {
@@ -138,6 +139,19 @@ private:
         uint8_t                  lastFreqHz;
         uint32_t                 lastPerpetualWh;
         uint8_t                  consecutiveFails;
+        // Sondes Niveau 1 (Surveillance) & Niveau 2 (Apprentissage / Débogage)
+        uint32_t                 gattOkCount;
+        uint32_t                 gattFailConnectCount;
+        uint32_t                 gattFailAuthCount;
+        uint32_t                 gattFailCmdCount;
+        uint32_t                 greyZoneDeferCount;
+        uint32_t                 b2CatchupCount;
+        float                    emaDurationMs;
+        uint16_t                 lastDurationMs;
+        uint16_t                 maxDurationMs;
+        uint32_t                 maxSingleDeltaWh;
+        int16_t                  lastPlugDriftSec;
+        bool                     hasPlugDriftSample;
     };
 
     SEMControlTower&         m_tower;
@@ -173,6 +187,8 @@ private:
     char     m_topicCmdPinSub[64];
     char     m_topicCmdOtaSub[64];
     char     m_topicOtaStatusPub[64];
+    char     m_topicHealthPub[64];
+    char     m_topicCmdDiagSub[64];
     char     m_topicCmdModeSub[64];
     char     m_topicCmdPollSecSub[64];
     char     m_topicStateWifiRssiPub[64];
@@ -193,7 +209,23 @@ private:
     char          m_otaExpectedMd5[33];
     uint32_t      m_otaExpectedSize;
     uint32_t      m_lastTelemetryPubMs;
+    uint32_t      m_lastHealthPubMs;
     uint32_t      m_lastWifiCheckMs;
+
+    // Sondes boîte noire & observabilité (BKL-013)
+    bool              m_bootProbeRecorded;
+    uint32_t          m_bootCount;
+    uint32_t          m_crashCount;
+    char              m_lastResetReason[16];
+    char              m_lastCrashReason[16];
+    bool              m_wifiWasConnected;
+    uint32_t          m_wifiDisconnectCount;
+    volatile bool     m_hadMqttConnectedOnce;
+    volatile uint32_t m_mqttDisconnectCount;
+    uint32_t          m_towerGattOkTotal;
+    uint32_t          m_towerGattFailTotal;
+    bool              m_learningProbesActive;
+    char              m_learningScope[32];
 
     // File circulaire de réception Core 0 / tâche MQTT -> Core 1
     RxMqttMessage m_rxQueue[RX_QUEUE_CAPACITY];
@@ -205,6 +237,7 @@ private:
 
     void initHardwareUidAndDefaultName();
     void buildTopicStrings();
+    void recordBootProbeInNvs();
     void loadOrSeedNvsConfig(const SEMTowerBootstrapSeed& seed);
     void saveNvsConfig();
 
@@ -240,6 +273,10 @@ private:
     void publishEffectiveConfigSnapshot();
     void publishActivePoolSnapshot();
     void publishTelemetryAndScanState();
+    void publishHealthReport();
+    void handleObservabilityPolicyUpdate(const char* jsonStr);
+    void handleDiagCommand(const char* jsonStr);
+    bool isPlugInLearningScope(const PlugNodeCache& p) const;
 
     void publishPlugAutoDiscovery(PlugNodeCache& entry);
     void publishPlugPollTelemetry(PlugNodeCache& entry, const TowerTickEvent& ev);

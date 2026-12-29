@@ -621,6 +621,8 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     // Garde-fou critique : refuser toute session GATT si l'horloge NTP de l'ESP32 n'est pas encore valide (>= 2025),
     // afin de ne jamais envoyer setDateTime(1970) à une prise ni corrompre m_lastCounterEpoch.
     if ((espTime.tm_year + 1900) < 2025) {
+        outReport.gattSessionOpened = false;
+        outReport.failStage         = POLL_FAIL_NTP_UNSYNCED;
         return false;
     }
 
@@ -634,6 +636,8 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     if (isEspTimeInPreBasculeWindow(espTime)) {
         m_inGreyZone                 = true;
         outReport.pollSuccess        = true;
+        outReport.gattSessionOpened  = false;
+        outReport.failStage          = POLL_FAIL_NONE;
         outReport.isHw3              = m_isHw3;
         outReport.inGreyZonePriority = true;
         outReport.syncStatus         = SYNC_DEFERRED_ESP_GUARD;
@@ -646,6 +650,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     // =================================================================================================================
     // ÉTAPE 2 — CONNEXION BLE SÉQUENTIELLE & AUTHENTIFICATION PIN (0x1700)
     // =================================================================================================================
+    outReport.gattSessionOpened = true;
     bool connected = false;
     for (int attempt = 1; attempt <= 2; attempt++) {
         if (m_device.connect(5000)) {
@@ -655,6 +660,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
         delay(250);
     }
     if (!connected) {
+        outReport.failStage = POLL_FAIL_BLE_CONNECT;
         return false;
     }
 
@@ -663,6 +669,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
 
     bool pinChangedNow = false;
     if (!authenticateAndEnforceTargetPin(pinChangedNow)) {
+        outReport.failStage = POLL_FAIL_PIN_AUTH;
         m_device.disconnect();
         return false;
     }
@@ -673,6 +680,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
     // Lecture rapide 0x0400 avant Sync pour connaître l'état actuel du relais (nécessaire si Sonde Zone Grise)
     SEMTelemetry tel;
     if (m_device.captureMeasurement(tel) != SEM_OK) {
+        outReport.failStage = POLL_FAIL_GATT_CMD;
         m_device.disconnect();
         return false;
     }
@@ -803,6 +811,7 @@ bool ManagedSEM6000::pollCycle(const struct tm& espTime, ManagedPollReport& outR
 
     uint16_t hourlyWh[24] = {0};
     if (m_device.requestDayHistory(hourlyWh) != SEM_OK) {
+        outReport.failStage = POLL_FAIL_GATT_CMD;
         m_device.disconnect();
         return false;
     }

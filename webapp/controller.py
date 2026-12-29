@@ -24,8 +24,28 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import paho.mqtt.client as mqtt
 
+from diagnostics import (
+    collect_host_health,
+    evaluate_system_invariants,
+    reconcile_domoticz_sqlite,
+    resolve_domoticz_db_path,
+)
 from scoring import SLEEP_MODES, compute_affinity_score
 from storage import LocalHistoryStore, now_iso_local
+
+
+DEFAULT_OBSERVABILITY_POLICY: Dict[str, Any] = {
+    "schema_version": 1,
+    "updated_at": "",
+    "updated_by": "system_default",
+    "check_period_min": 5,
+    "domoticz_wh_tolerance": 15,
+    "gatt_warn_fail_pct": 15,
+    "learning_mode": "OFF",        # "OFF" | "TTL_24H" | "TTL_7D" | "PERMANENT"
+    "learning_active": False,
+    "learning_scope": "all",       # "all" | "<tower_uid>" | "<plug_uid>"
+    "learning_expires_epoch": 0,
+}
 
 
 DEFAULT_GLOBAL_POLICY: Dict[str, Any] = {
@@ -188,6 +208,15 @@ class SEMNetworkController:
         self.recommendations: Dict[str, Dict[str, Any]] = {}  # rec_id -> recommendation JSON
         self.policy: Dict[str, Any] = copy.deepcopy(DEFAULT_GLOBAL_POLICY)
         self._policy_seen_on_broker: bool = False
+        self.observability_policy: Dict[str, Any] = copy.deepcopy(DEFAULT_OBSERVABILITY_POLICY)
+        self._obs_policy_seen_on_broker: bool = False
+        self._started_ts: float = time.time()
+        self._mqtt_disconnect_count: int = 0
+        self._had_mqtt_once: bool = False
+        self._domoticz_db_path: Optional[Path] = resolve_domoticz_db_path()
+        self._last_diag_check_ts: float = 0.0
+        self._last_alert_ids_logged: Set[str] = set()
+        self._last_diagnostics_state: Dict[str, Any] = {}
 
         # Diffusion SSE temps réel vers les onglets navigateurs ouverts
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -243,10 +272,11 @@ class SEMNetworkController:
             pass
 
     def _periodic_worker(self) -> None:
-        """Évalue périodiquement les recommandations et rafraîchit sem6000/observed/radio_matrix."""
+        """Évalue périodiquement les recommandations, rafraîchit radio_matrix et exécute les sondes BKL-013."""
         time.sleep(2.5)
         while not self._bg_stop.is_set():
             try:
+                now = time.time()
                 if self.mqtt_connected:
                     if not self._policy_seen_on_broker:
                         with self._lock:
@@ -256,7 +286,25 @@ class SEMNetworkController:
                             pol_copy = copy.deepcopy(self.policy)
                         self._publish_json("sem6000/policies/global", pol_copy, retain=True)
 
+                    if not self._obs_policy_seen_on_broker:
+                        with self._lock:
+                            self._obs_policy_seen_on_broker = True
+                            if not self.observability_policy.get("updated_at"):
+                                self.observability_policy["updated_at"] = now_iso_local()
+                            obs_copy = copy.deepcopy(self.observability_policy)
+                        self._publish_json("sem6000/policies/observability", obs_copy, retain=True)
+
+                    self._check_observability_ttl_expiration(now)
                     self._evaluate_recommendations_and_publish_matrix()
+
+                # Exécution permanente Niveau 1 : premier passage rapide à T+6s puis selon check_period_min (défaut 5 min)
+                with self._lock:
+                    period_sec = max(60, int(self.observability_policy.get("check_period_min", 5)) * 60)
+                    last_chk = self._last_diag_check_ts
+                if last_chk == 0.0 and (now - self._started_ts) >= 6.0:
+                    self.run_diagnostics_check(record_snapshot=True)
+                elif last_chk > 0.0 and (now - last_chk) >= period_sec:
+                    self.run_diagnostics_check(record_snapshot=True)
             except Exception:
                 pass
             self._bg_stop.wait(15.0)
@@ -269,11 +317,14 @@ class SEMNetworkController:
         with self._lock:
             self.mqtt_connected = bool(ok)
         if ok:
+            with self._lock:
+                self._had_mqtt_once = True
             client.subscribe(
                 [
                     ("sem6000/towers/+/status", 1),
                     ("sem6000/towers/+/config/current", 1),
                     ("sem6000/towers/+/ota/status", 1),
+                    ("sem6000/towers/+/health", 1),
                     ("sem6000/towers/+/telemetry", 0),
                     ("sem6000/towers/+/passive_scan", 0),
                     ("sem6000/towers/+/assigned_pool", 1),
@@ -286,6 +337,7 @@ class SEMNetworkController:
                     ("sem6000/plugs/+/state/relay", 1),
                     ("sem6000/plugs/+/state/telemetry", 1),
                     ("sem6000/policies/global", 1),
+                    ("sem6000/policies/observability", 1),
                     ("sem6000/recommendations/+", 1),
                     ("sem6000/decisions/assignments/+", 1),
                 ]
@@ -301,6 +353,8 @@ class SEMNetworkController:
 
     def _on_disconnect(self, client: mqtt.Client, userdata: Any, *args: Any) -> None:
         with self._lock:
+            if self.mqtt_connected and self._had_mqtt_once:
+                self._mqtt_disconnect_count += 1
             self.mqtt_connected = False
         self._notify_sse("mqtt_status")
 
@@ -334,6 +388,15 @@ class SEMNetworkController:
                     self._policy_seen_on_broker = True
                     self.policy = self._merge_policy(data)
                 self._notify_sse("policy_updated")
+                return
+
+            # 3-bis. Politique d'Observabilité & Sondes (BKL-013) : sem6000/policies/observability
+            if topic == "sem6000/policies/observability" and raw:
+                data = json.loads(raw)
+                with self._lock:
+                    self._obs_policy_seen_on_broker = True
+                    self.observability_policy = self._merge_observability_policy(data)
+                self._notify_sse("observability_updated")
                 return
 
             # 4. Recommandations : sem6000/recommendations/<rec_id>
@@ -385,6 +448,7 @@ class SEMNetworkController:
                 "observed_ble_active": None,
                 "observed_wifi_ssid": "",
                 "ota_status": {},
+                "health": {},
             }
             self.towers[tower_uid] = t
         return t
@@ -619,6 +683,17 @@ class SEMNetworkController:
                 )
                 self._publish_json("sem6000/events/governance", ev_ota, retain=False)
             self._notify_sse("tower_ota")
+
+        elif sub == "health" and raw:
+            data = json.loads(raw)
+            data["_rx_ts"] = now
+            with self._lock:
+                t = self._ensure_tower_slot(tower_uid)
+                t["health"] = data
+                if data.get("name"):
+                    t["friendly_name"] = str(data["name"])
+                t["last_seen_ts"] = now
+            self._notify_sse("tower_health")
 
         elif sub == "telemetry" and raw:
             data = json.loads(raw)
@@ -1118,6 +1193,12 @@ class SEMNetworkController:
         )
 
         ota_info = self.get_ota_catalog_info()
+        with self._lock:
+            obs_pol = copy.deepcopy(self.observability_policy)
+            diag_cached = copy.deepcopy(self._last_diagnostics_state)
+        exp_ep = int(obs_pol.get("learning_expires_epoch", 0) or 0)
+        obs_pol["learning_remaining_s"] = max(0, int(exp_ep - now)) if (obs_pol.get("learning_active") and exp_ep > 0) else 0
+
         return {
             "generated_at": now_iso_local(),
             "mqtt": {
@@ -1129,6 +1210,8 @@ class SEMNetworkController:
             "towers": towers_list,
             "plugs": plugs_out,
             "policy": policy,
+            "observability_policy": obs_pol,
+            "diagnostics": diag_cached,
             "recommendations": open_recs,
             "mains_voltage_v": mains_v,
             "ota": ota_info,
@@ -2129,6 +2212,301 @@ class SEMNetworkController:
         self._publish_json("sem6000/events/governance", ev, retain=False)
         self._notify_sse("policy_updated")
         return merged
+
+    # ------------------------------------------------------------------
+    # Observabilité, Sondes Déterministes & Réconciliation Domoticz (BKL-013)
+    # ------------------------------------------------------------------
+    def _merge_observability_policy(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
+        merged = copy.deepcopy(DEFAULT_OBSERVABILITY_POLICY)
+        if not isinstance(incoming, dict):
+            return merged
+
+        chk = int(incoming.get("check_period_min", merged["check_period_min"]))
+        merged["check_period_min"] = chk if chk in (5, 15, 30, 60) else max(5, min(60, chk))
+        merged["domoticz_wh_tolerance"] = max(2, min(500, int(incoming.get("domoticz_wh_tolerance", 15))))
+        merged["gatt_warn_fail_pct"] = max(2, min(80, int(incoming.get("gatt_warn_fail_pct", 15))))
+
+        mode = str(incoming.get("learning_mode", "OFF") or "OFF").upper()
+        if mode not in ("OFF", "TTL_24H", "TTL_7D", "PERMANENT"):
+            mode = "OFF"
+        merged["learning_mode"] = mode
+
+        scope = str(incoming.get("learning_scope", "all") or "all").strip()
+        merged["learning_scope"] = scope or "all"
+
+        exp_ep = int(incoming.get("learning_expires_epoch", 0) or 0)
+        now_ep = int(time.time())
+        if mode == "OFF":
+            merged["learning_active"] = False
+            merged["learning_expires_epoch"] = 0
+        elif mode == "PERMANENT":
+            merged["learning_active"] = True
+            merged["learning_expires_epoch"] = 0
+        else:
+            if exp_ep <= 0:
+                ttl_s = 86400 if mode == "TTL_24H" else (7 * 86400)
+                exp_ep = now_ep + ttl_s
+            if exp_ep <= now_ep:
+                merged["learning_mode"] = "OFF"
+                merged["learning_active"] = False
+                merged["learning_expires_epoch"] = 0
+            else:
+                merged["learning_active"] = True
+                merged["learning_expires_epoch"] = exp_ep
+
+        for k in ("schema_version", "updated_at", "updated_by"):
+            if k in incoming:
+                merged[k] = incoming[k]
+        return merged
+
+    def _check_observability_ttl_expiration(self, now: float) -> None:
+        expired_pol: Optional[Dict[str, Any]] = None
+        with self._lock:
+            pol = self.observability_policy
+            exp_ep = int(pol.get("learning_expires_epoch", 0) or 0)
+            if pol.get("learning_active") and exp_ep > 0 and int(now) >= exp_ep:
+                pol["learning_mode"] = "OFF"
+                pol["learning_active"] = False
+                pol["learning_expires_epoch"] = 0
+                pol["updated_at"] = now_iso_local()
+                pol["updated_by"] = "ttl_auto_off"
+                expired_pol = copy.deepcopy(pol)
+        if expired_pol:
+            self._publish_json("sem6000/policies/observability", expired_pol, retain=True)
+            ev = self.store.add_audit_event(
+                pillar="POLICY",
+                category="OBSERVABILITY_TTL_EXPIRED",
+                actor="controller",
+                summary_fr="Fenêtre d'observation Niveau 2 (Débogage / Apprentissage) arrivée à échéance -> retour automatique en Surveillance sobre Niveau 1.",
+                details=expired_pol,
+            )
+            self._publish_json("sem6000/events/governance", ev, retain=False)
+            self._notify_sse("observability_updated")
+
+    def update_observability_policy(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            base = copy.deepcopy(self.observability_policy)
+        incoming = copy.deepcopy(base)
+        incoming.update(patch or {})
+
+        # Si l'admin ré-arme explicitement un mode TTL, recalculer l'échéance à partir de maintenant
+        new_mode = str((patch or {}).get("learning_mode", "")).upper()
+        if new_mode in ("TTL_24H", "TTL_7D"):
+            ttl_s = 86400 if new_mode == "TTL_24H" else (7 * 86400)
+            incoming["learning_expires_epoch"] = int(time.time()) + ttl_s
+
+        merged = self._merge_observability_policy(incoming)
+        merged["updated_at"] = now_iso_local()
+        merged["updated_by"] = "admin"
+        with self._lock:
+            self.observability_policy = merged
+            self._obs_policy_seen_on_broker = True
+
+        self._publish_json("sem6000/policies/observability", merged, retain=True)
+        ev = self.store.add_audit_event(
+            pillar="POLICY",
+            category="OBSERVABILITY_POLICY_UPDATED",
+            actor="admin",
+            summary_fr=(
+                f"Observabilité mise à jour : contrôle Niveau 1 toutes les {merged['check_period_min']} min, "
+                f"tolérance Domoticz ±{merged['domoticz_wh_tolerance']} Wh, alerte GATT {merged['gatt_warn_fail_pct']} %, "
+                f"sondes Niveau 2 = {merged['learning_mode']} (cible={merged['learning_scope']})."
+            ),
+            details=merged,
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        # Rafraîchir immédiatement le bilan de cohérence avec les nouveaux seuils
+        self.run_diagnostics_check(record_snapshot=False, force_tower_refresh=True)
+        return merged
+
+    def reset_learning_counters(self, target_tower_uid: str = "all") -> Dict[str, Any]:
+        with self._lock:
+            if target_tower_uid and target_tower_uid != "all":
+                if target_tower_uid not in self.towers:
+                    raise ValueError(f"Tour '{target_tower_uid}' introuvable.")
+                targets = [target_tower_uid]
+            else:
+                targets = [uid for uid, t in self.towers.items() if t.get("status") == "online"]
+
+        for t_uid in targets:
+            self._publish_json(f"sem6000/towers/{t_uid}/cmd/diag", {"action": "reset_l2"}, retain=False, qos=1)
+
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="DIAG_L2_COUNTERS_RESET",
+            actor="admin",
+            target_uid=target_tower_uid,
+            summary_fr=f"Remise à zéro des compteurs de session GATT demandée sur {len(targets)} Tour(s) ({target_tower_uid}).",
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        return {"towers_notified": targets}
+
+    def clear_crash_counters(self, target_tower_uid: str = "all") -> Dict[str, Any]:
+        with self._lock:
+            if target_tower_uid and target_tower_uid != "all":
+                if target_tower_uid not in self.towers:
+                    raise ValueError(f"Tour '{target_tower_uid}' introuvable.")
+                targets = [target_tower_uid]
+            else:
+                targets = [uid for uid, t in self.towers.items() if t.get("status") == "online"]
+
+        for t_uid in targets:
+            self._publish_json(f"sem6000/towers/{t_uid}/cmd/diag", {"action": "clear_crashes"}, retain=False, qos=1)
+
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="DIAG_NVS_CRASHES_CLEARED",
+            actor="admin",
+            target_uid=target_tower_uid,
+            summary_fr=f"Acquittement et remise à zéro du compteur de crashs NVS demandés sur {len(targets)} Tour(s) ({target_tower_uid}).",
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        return {"towers_notified": targets}
+
+    def run_diagnostics_check(
+        self,
+        *,
+        record_snapshot: bool = True,
+        force_tower_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        if force_tower_refresh and self.mqtt_connected:
+            with self._lock:
+                online_uids = [uid for uid, t in self.towers.items() if t.get("status") == "online"]
+            for t_uid in online_uids:
+                self._publish_json(f"sem6000/towers/{t_uid}/cmd/diag", {"action": "refresh"}, retain=False, qos=0)
+
+        snap = self.build_network_snapshot()
+        with self._lock:
+            obs_pol = copy.deepcopy(self.observability_policy)
+            mirrors_copy = copy.deepcopy(self.plug_energy_mirror)
+            mqtt_disc = self._mqtt_disconnect_count
+            dom_db = self._domoticz_db_path
+            if dom_db is None or not dom_db.exists():
+                dom_db = resolve_domoticz_db_path()
+                self._domoticz_db_path = dom_db
+
+        host_h = collect_host_health(
+            sem_db_path=self.store.db_path,
+            domoticz_db_path=dom_db,
+            controller_started_ts=self._started_ts,
+            mqtt_connected=self.mqtt_connected,
+            mqtt_disconnect_count=mqtt_disc,
+        )
+        dom_recon = reconcile_domoticz_sqlite(
+            domoticz_db_path=dom_db,
+            plugs_snapshot=snap["plugs"],
+            energy_mirrors=mirrors_copy,
+            wh_tolerance=int(obs_pol.get("domoticz_wh_tolerance", 15)),
+        )
+        invariants = evaluate_system_invariants(
+            mqtt_connected=self.mqtt_connected,
+            towers=snap["towers"],
+            plugs=snap["plugs"],
+            host_health=host_h,
+            domoticz_recon=dom_recon,
+            gatt_warn_fail_pct=float(obs_pol.get("gatt_warn_fail_pct", 15)),
+        )
+
+        # Journalisation automatique des transitions vers ALERT dans le journal de gouvernance
+        current_alert_ids = {c["id"] for c in invariants["checks"] if c["status"] == "ALERT"}
+        with self._lock:
+            new_alerts = current_alert_ids - self._last_alert_ids_logged
+            self._last_alert_ids_logged = current_alert_ids
+        for chk in invariants["checks"]:
+            if chk["id"] in new_alerts:
+                ev_a = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="HEALTH_INVARIANT_ALERT",
+                    actor="diagnostics",
+                    target_uid=chk["id"],
+                    summary_fr=f"[Sonde {chk['title']}] {chk['summary_fr']}",
+                    details=chk,
+                )
+                if self.mqtt_connected:
+                    self._publish_json("sem6000/events/governance", ev_a, retain=False)
+
+        if record_snapshot:
+            compact_towers: Dict[str, Any] = {}
+            for t in snap["towers"]:
+                h = t.get("health") or {}
+                hp = h.get("heap") or {}
+                bt = h.get("boot") or {}
+                gt = h.get("gatt") or {}
+                compact_towers[t["tower_uid"]] = {
+                    "online": t.get("status") == "online",
+                    "free_kb": round(float(hp["free_b"]) / 1024.0, 1) if hp.get("free_b") is not None else None,
+                    "min_free_kb": round(float(hp["min_free_b"]) / 1024.0, 1) if hp.get("min_free_b") is not None else None,
+                    "frag_pct": hp.get("frag_pct"),
+                    "crashes": bt.get("crash_count"),
+                    "gatt_ok": gt.get("ok_total"),
+                    "gatt_fail": gt.get("fail_total"),
+                }
+            compact_metrics = {
+                "host": {
+                    "cpu_temp_c": host_h.get("cpu_temp_c"),
+                    "disk_free_gb": (host_h.get("storage") or {}).get("free_gb"),
+                    "sem_db_kb": (host_h.get("storage") or {}).get("sem_network_db_kb"),
+                    "under_voltage": bool((host_h.get("power_throttled") or {}).get("under_voltage_now")),
+                },
+                "domoticz": {
+                    "available": dom_recon.get("available"),
+                    "synced": dom_recon.get("synced_count"),
+                    "drifts": dom_recon.get("drift_count"),
+                    "timeouts": dom_recon.get("timeout_count"),
+                    "max_abs_delta_wh": dom_recon.get("max_abs_delta_wh"),
+                },
+                "towers": compact_towers,
+            }
+            self.store.record_health_snapshot(invariants["overall_status"], compact_metrics)
+
+        trends_24h = self.store.get_health_history_summary(hours=24)
+        trends_30d = self.store.get_health_history_summary(hours=24 * 30)
+
+        diag_obj = {
+            "checked_at": now_iso_local(),
+            "checked_at_epoch": int(time.time()),
+            "invariants": invariants,
+            "host": host_h,
+            "domoticz": dom_recon,
+            "trends_24h": trends_24h,
+            "trends_30d": trends_30d,
+        }
+        with self._lock:
+            self._last_diag_check_ts = time.time()
+            self._last_diagnostics_state = diag_obj
+
+        self._notify_sse("diagnostics_updated")
+        return diag_obj
+
+    def build_diagnostics_bundle(self) -> Dict[str, Any]:
+        """Construit le bundle JSON auto-porteur complet ('Raw API' esprit SixBack) pour inspection ou archivage."""
+        diag = self.run_diagnostics_check(record_snapshot=False, force_tower_refresh=False)
+        snap = self.build_network_snapshot()
+        with self._lock:
+            mirrors_copy = copy.deepcopy(self.plug_energy_mirror)
+
+        return {
+            "bundle_schema": "sem6000_diagnostics_bundle_v1",
+            "console_version": "0.2.7",
+            "generated_at": now_iso_local(),
+            "observability_policy": snap.get("observability_policy", {}),
+            "invariants": diag["invariants"],
+            "host": diag["host"],
+            "domoticz_reconciliation": diag["domoticz"],
+            "history_trends": {
+                "last_24h": diag["trends_24h"],
+                "last_7d": self.store.get_health_history_summary(hours=24 * 7),
+                "last_30d": diag["trends_30d"],
+                "recent_snapshots": self.store.list_recent_health_snapshots(limit=48),
+            },
+            "mqtt": snap["mqtt"],
+            "towers": snap["towers"],
+            "plugs": snap["plugs"],
+            "energy_mirrors": mirrors_copy,
+            "global_policy": snap["policy"],
+            "open_recommendations": snap["recommendations"],
+            "recent_audit_events": self.store.list_audit_events(limit=60),
+        }
 
     def seed_known_equipment_names(self) -> int:
         """Option à la demande : importe les noms humains depuis docs/SEM6000 - adresses MAC de mes equipements.txt."""

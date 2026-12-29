@@ -99,7 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="GatewaySEM6000 — Console de Supervision & Gouvernance",
-    version="0.2.5",
+    version="0.2.7",
     lifespan=lifespan,
 )
 
@@ -313,6 +313,43 @@ async def api_dismiss_rec(rec_id: str, body: Optional[Dict[str, Any]] = None) ->
 async def api_update_policy(body: Dict[str, Any]) -> JSONResponse:
     merged = controller.update_global_policy(body)
     return JSONResponse({"ok": True, "policy": merged})
+
+
+@app.post("/api/policies/observability")
+async def api_update_observability_policy(body: Dict[str, Any]) -> JSONResponse:
+    merged = controller.update_observability_policy(body)
+    return JSONResponse({"ok": True, "observability_policy": merged})
+
+
+@app.post("/api/diagnostics/check-now")
+async def api_diagnostics_check_now() -> JSONResponse:
+    diag = controller.run_diagnostics_check(record_snapshot=True, force_tower_refresh=True)
+    return JSONResponse({"ok": True, "diagnostics": diag})
+
+
+@app.post("/api/diagnostics/reset-l2")
+async def api_diagnostics_reset_l2(body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        target = str((body or {}).get("tower_uid", "all") or "all").strip()
+        res = controller.reset_learning_counters(target_tower_uid=target)
+        return JSONResponse({"ok": True, **res})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/diagnostics/clear-crashes")
+async def api_diagnostics_clear_crashes(body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        target = str((body or {}).get("tower_uid", "all") or "all").strip()
+        res = controller.clear_crash_counters(target_tower_uid=target)
+        return JSONResponse({"ok": True, **res})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/diagnostics/bundle")
+async def api_diagnostics_bundle() -> JSONResponse:
+    return JSONResponse(controller.build_diagnostics_bundle())
 
 
 @app.post("/api/security/park-pin")

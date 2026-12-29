@@ -40,8 +40,9 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 * `config/current` (`Retained`) : configuration effective persistée en NVS par la Tour (`fw_version`, `ota_partition`, `park_pin_tag`, `active_wifi_slot`, `wifi_preferred`, `wifi_secondary_ssid`, `ip`, `broker`)
 * `assigned_pool` (`Retained`) : liste des prises confiées en GATT à cette Tour (+ `release_pin_macs` pour remise à `0000` lors d'une exclusion volontaire)
 * `active_pool` (`Retained`) : acquittement des prises effectivement verrouillées par cette Tour
+* `health` (`Retained`, ~60 s) : boîte noire NVS (`boot_count`, `crash_count`, `last_reset`), SRAM/pile (`free_b`, `min_free_b`, `largest_block_b`, `stack_min_free_b`), réseau et compteurs GATT Niveau 1 (+ `plugs_l2` si mode Apprentissage Niveau 2 actif)
 * `ota/status` (Non-retained) : progression temps réel d'une mise à jour firmware OTA (`queued`, `downloading`, `verifying`, `rebooting`, `error`)
-* `cmd/mode`, `cmd/poll_sec`, `cmd/wifi`, `cmd/pin`, `cmd/ota` (Non-retained : secrets Wi-Fi, PIN 32 bits et jetons OTA jamais stockés sur le broker)
+* `cmd/mode`, `cmd/poll_sec`, `cmd/wifi`, `cmd/pin`, `cmd/ota`, `cmd/diag` (Non-retained : secrets Wi-Fi, PIN 32 bits et jetons OTA jamais stockés sur le broker)
 
 ### 2.2 Topics des Prises (`sem6000/plugs/<plug_uid>/...`)
 *(où `<plug_uid>` est dérivé de la MAC normalisée : `sem_plug_b0b1136b43f0`)*
@@ -56,6 +57,7 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 ### 2.3 Topics de Gouvernance
 * `sem6000/observed/radio_matrix` (`Retained`) : matrice consolidée multi-tours + scores d'affinité `/100`.
 * `sem6000/policies/global` (`Retained`) : seuils radio (`min_manageable_rssi_dbm: -90`, `handover_min_gain_db: 8`), capacité (`max_plugs_per_tower: 6`), délais (`tower_offline_failover_sec: 180`, `plug_abandon_recommend_days: 14`) et modes d'autonomie (`DISABLED` | `MANUAL_ONLY` | `RECOMMEND_ONLY` | `AUTO_EXECUTE`).
+* `sem6000/policies/observability` (`Retained`) : les 4 paramètres sobres d'observabilité (`check_period_min: 5`, `domoticz_wh_tolerance: 15`, `gatt_warn_fail_pct: 15`, `learning_mode` avec auto-extinction TTL `24 h` / `7 j` et `learning_scope`).
 * `sem6000/recommendations/<rec_id>` (`Retained`) : recommandations explicables ouvertes.
 * `sem6000/decisions/assignments/<plug_uid>` (`Retained`) : décisions exécutoires avec `previous_tower_uid` pour `Rollback` en un clic.
 * `sem6000/events/governance` (Non-retained) : flux temps réel des événements.
@@ -79,9 +81,10 @@ Les topics MQTT d'état d'une prise sont adressés par l'identifiant immuable de
 
 ---
 
-## 4. État de Réalisation & Déploiement Production (`Console v0.2.5`)
+## 4. État de Réalisation & Déploiement Production (`Console v0.2.7`)
 
 * **Jalon 1 (`LIVRÉ`) :** Démon Python `FastAPI` + `paho-mqtt` + `SQLite`, Matrice Sonar multi-tours à tri stable (`Par Tour puis Nom` / `Par Nom`), baptême & qualification `DISCOVERED / IGNORED`, pré-configuration matérielle LED/Tarif `0,10 €`, Flotte des Tours & Paramétrage complet MQTT + Double Wi-Fi pilotable à distance avec repli de sécurité.
-* **Jalon 2 (`LIVRÉ`) :** Exécution dynamique de `assigned_pool`, `hardware_config`, verrouillage/libération automatique du **Code PIN binaire 32 bits** (`webapp/.env`, empreinte `#XXXX`) et hydratation atomique complète de `energy_mirror` (`SEMTowerMqttNode v0.2.5` / `ManagedSEM6000 v0.2.4`) + Handover atomique inter-tours + remontée Domoticz épurée (`Énergie + Puissance combinées`, `Relais`, et capteur consolidé `Réseau électrique SEM6000`).
+* **Jalon 2 (`LIVRÉ`) :** Exécution dynamique de `assigned_pool`, `hardware_config`, verrouillage/libération automatique du **Code PIN binaire 32 bits** (`webapp/.env`, empreinte `#XXXX`) et hydratation atomique complète de `energy_mirror` (`SEMTowerMqttNode v0.2.5+` / `ManagedSEM6000 v0.2.4+`) + Handover atomique inter-tours + remontée Domoticz épurée (`Énergie + Puissance combinées`, `Relais`, et capteur consolidé `Réseau électrique SEM6000`).
 * **Jalon 3 (`LIVRÉ`) :** Moteur de Recommandations explicables (`RECOMMEND_ONLY`), approbation/rejet, épinglage et `Rollback` + **Dépôt et déploiement Firmware OTA HTTP** à manifeste `.rodata` déterministe (`@@SEM6000_FW_MANIFEST|...|END@@`) + Déploiement en service `systemd` (`sem6000-web`) sur le **Raspberry Pi 4** protégé par authentification HTTP Basic.
-* **Jalon 4 (`EN COURS`) :** Modes `AUTO_EXECUTE` opérationnels sous contrôle ; restant à spécifier/implémenter : arbitrage énergétique `HOLD_DOMOTICZ` (`BKL-001`) et stratégie de résorption sans rebond des baisses d'index face à `total_increasing` Domoticz (`BKL-012`).
+* **Observabilité & Réconciliation Déterministe (`BKL-013`, `LIVRÉ v0.2.7`) :** Onglet **`🩺 Santé & Sondes`** à 2 niveaux (Surveillance permanente 5 min + Apprentissage à TTL), 6 invariants déterministes, réconciliation SQLite Domoticz + WAL par snapshot RAM `/dev/shm` sous `CAP_DAC_READ_SEARCH`, rétention étagée 30 j / 180 j et export `/api/diagnostics/bundle` (`tools/fetch_diag.ps1`).
+* **Jalon 4 (`EN COURS`) :** Modes `AUTO_EXECUTE` opérationnels sur le parc complet (3 Tours, 10 prises gérées) ; restant à spécifier/implémenter : arbitrage énergétique `HOLD_DOMOTICZ` (`BKL-001`) et stratégie de gel monotone sur baisse d'index (`BKL-012`).

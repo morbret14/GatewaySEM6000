@@ -25,9 +25,9 @@
  *   - Zéro allocation dynamique dans tick() ni dans le callback NimBLE sur Core 0.
  *   - Synchronisation Core 0 (NimBLE Host) <-> Core 1 (Application) par section critique portMUX_TYPE RAII en SRAM interne.
  *
- * @version 0.3.2
+ * @version 0.3.3
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
+ * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
  */
 
 #ifndef SEM_CONTROL_TOWER_H
@@ -40,15 +40,15 @@
 #include "ManagedSEM6000.h"
 
 static_assert(SEM6000_DEVICE_VERSION_HEX >= 0x000401,
-              "SEMControlTower v0.3.1 requiert SEM6000Device >= v0.4.1");
-static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000204,
-              "SEMControlTower v0.3.2 requiert ManagedSEM6000 >= v0.2.4");
+              "SEMControlTower v0.3.3 requiert SEM6000Device >= v0.4.1");
+static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000205,
+              "SEMControlTower v0.3.3 requiert ManagedSEM6000 >= v0.2.5");
 
 #define SEM_CONTROL_TOWER_VERSION_MAJOR 0
 #define SEM_CONTROL_TOWER_VERSION_MINOR 3
-#define SEM_CONTROL_TOWER_VERSION_PATCH 2
-#define SEM_CONTROL_TOWER_VERSION_HEX   0x000302
-#define SEM_CONTROL_TOWER_VERSION_STR   "0.3.2"
+#define SEM_CONTROL_TOWER_VERSION_PATCH 3
+#define SEM_CONTROL_TOWER_VERSION_HEX   0x000303
+#define SEM_CONTROL_TOWER_VERSION_STR   "0.3.3"
 
 enum TowerOperatingMode : uint8_t {
     TOWER_MODE_NOMINAL = 0,        // En service : scrutation périodique active + scan passif BLE entre les sessions

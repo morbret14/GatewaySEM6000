@@ -1,10 +1,11 @@
 /**
  * @file SEMControlTower.cpp
- * @brief Implémentation de la Couche 3 SEMControlTower v0.3.2 :
- *        - Hydratation complète du miroir énergétique inter-tours (ManagedEnergyMirrorState) à l'enrôlement dynamique.
- * @version 0.3.2
+ * @brief Implémentation de la Couche 3 SEMControlTower v0.3.3 :
+ *        - Hydratation complète du miroir énergétique inter-tours (ManagedEnergyMirrorState).
+ *        - Comptage exact des sessions BLE GATT réellement engagées (hors pré-filtre ZONE_GRISE sans connexion).
+ * @version 0.3.3
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
- * @requires ManagedSEM6000 >= v0.2.4 (MANAGED_SEM6000_VERSION_HEX >= 0x000204)
+ * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
  */
 
 #include "SEMControlTower.h"
@@ -823,7 +824,6 @@ bool SEMControlTower::tick(const struct tm& espTime, TowerTickEvent& outEvent) {
 
     stopPassiveScan();
     uint32_t tSessionStart = millis();
-    m_gattSessionCount++;
 
     strncpy(outEvent.targetLabel, slot.plug->getLabel(), sizeof(outEvent.targetLabel) - 1);
     strncpy(outEvent.targetMac, slot.macStr, sizeof(outEvent.targetMac) - 1);
@@ -832,6 +832,7 @@ bool SEMControlTower::tick(const struct tm& espTime, TowerTickEvent& outEvent) {
     outEvent.advRssiDbm = snapRssi;
 
     if (chosenReason == TOWER_REASON_RELAY_CMD) {
+        m_gattSessionCount++;
         bool targetOn = slot.pendingRelayTargetOn;
         slot.pendingRelayCmd = false;
 
@@ -870,6 +871,9 @@ bool SEMControlTower::tick(const struct tm& espTime, TowerTickEvent& outEvent) {
 
     bool pollOk = slot.plug->pollCycle(freshEsp, outEvent.pollReport, 0);
     uint32_t tSessionEnd = millis();
+    if (outEvent.pollReport.gattSessionOpened) {
+        m_gattSessionCount++;
+    }
 
     outEvent.type                   = TOWER_EVENT_POLL_COMPLETED;
     outEvent.pollReport.pollSuccess = pollOk;
