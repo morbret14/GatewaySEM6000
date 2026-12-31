@@ -263,7 +263,7 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 
 ### BKL-009 — Sélection Multi-Interfaces du Serveur MQTT (`Ethernet` vs `Wi-Fi`), Portabilité & Bascule `SEMControlTower`
 
-* **Statut :** `IDÉE / RÉFLEXION`
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT` *(Livré le `2026-12-31` dans `SEMTowerMqttNode v0.2.8` & `Console Web v0.2.8` via la Piste B zéro-modification Linux : politique `sem6000/policies/network` auto-dérivée de `SEM_MQTT_HOSTS` hors loopback, sonde TCP LWIP non bloquante `750-800 ms`, bascule à chaud sans reboot vers l'interface Ethernet Primaire `.38`, failover `25 s` vers le Wi-Fi Secours `.58`, failback automatique `5 min`, plus respect effectif du délai de grâce `tower_offline_failover_sec = 180 s` dans `SEMNetworkController`. Point de surveillance restant via les sondes `BKL-013` : vérifier sur 24h si `mqtt_disconnects` tombe à `0` ou si un réglage `arp_ignore=1` est utile sur le RPi 4.)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-09`) :**
   * `SEM6000Device` : **`v0.4.1`** | `ManagedSEM6000` : **`v0.2.1`** | `SEMControlTower` : **`v0.2.0`** | `SEMTowerMqttNode` : **`v0.1.0`** (client `<mqtt_client.h>` et résolution `<mdns.h>` natifs ESP-IDF, validés en endurance 46 min dans `exp_27` avec `Heap libre = 141.0 Ko` strictement stable sur >107 000 trames BLE).
   * Serveur hôte actuel : **Raspberry Pi 4** sous Raspberry Pi OS (*Bookworm*, `NetworkManager` actif), raccordé simultanément au même sous-réseau LAN `192.168.2.0/24` par **Ethernet Gigabit (`eth0 = .38`)** et par **Wi-Fi (`wlan0 = .58`, éloigné de la box)**, hébergeant `Mosquitto` (`0.0.0.0:1883`), `avahi-daemon` et `Domoticz v2026.3 (build 18349)`.

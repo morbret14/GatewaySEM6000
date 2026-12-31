@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.7" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.8" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-icon">🗼</span>
       <div>
-        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.7</span></h1>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.8</span></h1>
         <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
       </div>
     </div>
@@ -146,6 +146,28 @@
           <div class="pin-actions-row">
             <button type="submit" class="btn btn-primary">🔐 Appliquer au Parc &amp; aux Tours</button>
             <button type="button" id="btnResetParkPinDefault" class="btn btn-warning">🔓 Remettre tout le parc à 0000</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;">
+        <h3>🌐 Routage Réseau Broker MQTT des Tours (<code>sem6000/policies/network</code> — BKL-009)</h3>
+        <p class="muted">
+          Oriente prioritairement les Tours ESP32-S3 (<code>v0.2.8+</code>) vers l'interface <strong>Ethernet filaire</strong> du serveur Mosquitto (sonde TCP directe), tout en conservant l'interface <strong>Wi-Fi</strong> en repli automatique et le Zéro-Config <code>mDNS</code> pour toute nouvelle Tour.
+        </p>
+        <div id="networkBrokerStatusBox" class="op-group-box" style="margin:10px 0;"></div>
+        <form id="networkPolicyForm" class="obs-tuning-grid">
+          <label>1. IP / Hôte Broker LAN Primaire (Ethernet préféré)
+            <input type="text" id="netBrokerPrimary" maxlength="63" placeholder="ex: 192.168.2.38" class="mono" required />
+          </label>
+          <label>2. IP / Hôte Broker LAN Secours (Wi-Fi optionnel)
+            <input type="text" id="netBrokerSecondary" maxlength="63" placeholder="ex: 192.168.2.58" class="mono" />
+          </label>
+          <label>3. Port TCP Mosquitto
+            <input type="number" id="netBrokerPort" min="1" max="65535" step="1" value="1883" class="mono" required />
+          </label>
+          <div class="obs-save-cell">
+            <button type="submit" class="btn btn-primary">💾 Appliquer &amp; Rediriger les Tours</button>
           </div>
         </form>
       </div>
@@ -494,6 +516,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=0.2.7"></script>
+  <script src="/static/app.js?v=0.2.8"></script>
 </body>
 </html>

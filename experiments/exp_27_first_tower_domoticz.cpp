@@ -13,7 +13,7 @@
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
  * @requires SEMControlTower >= v0.3.3 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303)
- * @requires SEMTowerMqttNode >= v0.2.7 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000207)
+ * @requires SEMTowerMqttNode >= v0.2.8 (SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000208)
  */
 
 #include <Arduino.h>
@@ -32,8 +32,8 @@ static_assert(MANAGED_SEM6000_VERSION_HEX >= 0x000205,
               "exp_27_first_tower_domoticz.cpp requiert ManagedSEM6000 >= v0.2.5");
 static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303,
               "exp_27_first_tower_domoticz.cpp requiert SEMControlTower >= v0.3.3");
-static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000207,
-              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.7");
+static_assert(SEM_TOWER_MQTT_NODE_VERSION_HEX >= 0x000208,
+              "exp_27_first_tower_domoticz.cpp requiert SEMTowerMqttNode >= v0.2.8");
 
 // Dimensionnement généreux de la pile FreeRTOS de loopTask (16 Ko au lieu des 8 Ko par défaut Arduino-ESP32)
 SET_LOOP_TASK_STACK_SIZE(16384);

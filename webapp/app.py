@@ -99,7 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="GatewaySEM6000 — Console de Supervision & Gouvernance",
-    version="0.2.7",
+    version="0.2.8",
     lifespan=lifespan,
 )
 
@@ -319,6 +319,15 @@ async def api_update_policy(body: Dict[str, Any]) -> JSONResponse:
 async def api_update_observability_policy(body: Dict[str, Any]) -> JSONResponse:
     merged = controller.update_observability_policy(body)
     return JSONResponse({"ok": True, "observability_policy": merged})
+
+
+@app.post("/api/policies/network")
+async def api_update_network_policy(body: Dict[str, Any]) -> JSONResponse:
+    try:
+        merged = controller.update_network_policy(body)
+        return JSONResponse({"ok": True, "network_policy": merged})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/diagnostics/check-now")

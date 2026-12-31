@@ -381,8 +381,18 @@ function buildTowerTelemetryHtml(t) {
     ? `v${esc(fwVer)}${partLbl ? " (" + esc(partLbl) + ")" : ""}`
     : `<span class="muted">&lt; v0.2.3 (1er flash USB requis)</span>`;
 
+  const bSlot = cfg.broker_slot || "";
+  const bSlotBadge =
+    bSlot === "primary"
+      ? ` <span style="color:#4ade80;">[Ethernet Primaire ✅]</span>`
+      : bSlot === "secondary"
+      ? ` <span style="color:#fbbf24;">[Secours Wi-Fi ⚠️]</span>`
+      : bSlot === "mdns"
+      ? ` <span class="muted">[mDNS]</span>`
+      : "";
+
   return `
-    <div class="kv-item"><span>Adresse IP &amp; Broker</span><strong>${esc(cfg.ip || "—")} &rarr; ${esc(cfg.broker || "—")}</strong></div>
+    <div class="kv-item"><span>Adresse IP &amp; Broker</span><strong>${esc(cfg.ip || "—")} &rarr; ${esc(cfg.broker || "—")}${bSlotBadge}</strong></div>
     <div class="kv-item"><span>Wi-Fi Actif &amp; Signal</span><strong>${esc(wifiSsid)}${esc(activeSlotLabel)} (${esc(wifiRssi)})</strong></div>
     <div class="kv-item"><span>Wi-Fi Secondaire (Secours)</span><strong>${wifi2}</strong></div>
     <div class="kv-item"><span>Mémoire SRAM Libre &amp; Uptime</span><strong>${heapKb} · ${uptime}</strong></div>
@@ -690,6 +700,55 @@ function renderSecurityPinStatus() {
       <div>🔌 <strong>Prises gérées verrouillées en PIN 32 bits :</strong> <strong>${lockedPlugs} / ${managedPlugs}</strong> (la rotation s'effectue automatiquement au cycle BLE suivant)</div>
     </div>
   `;
+}
+
+let netPolicyFormDirty = false;
+function renderNetworkBrokerStatusAndForm() {
+  const box = document.getElementById("networkBrokerStatusBox");
+  const np = appState.network_policy || {};
+  const pri = np.broker_primary_host || "";
+  const sec = np.broker_secondary_host || "";
+  const port = np.broker_port ?? 1883;
+
+  if (box) {
+    const expectedPri = pri ? `${pri}:${port}` : "";
+    const towersHtml =
+      appState.towers.length === 0
+        ? `<span class="muted">Aucune Tour détectée.</span>`
+        : appState.towers
+            .map((t) => {
+              const cfg = t.config_current || {};
+              const brk = cfg.broker || "—";
+              const slot = cfg.broker_slot || "";
+              const onPri = slot === "primary" || (expectedPri && brk === expectedPri);
+              const badge =
+                t.status !== "online"
+                  ? "🔴 hors ligne"
+                  : onPri
+                  ? "✅ Primaire Ethernet"
+                  : !cfg.broker_slot
+                  ? "⬆️ OTA v0.2.8+ requise"
+                  : "⚠️ Secours / mDNS";
+              return `<span><strong>${esc(t.friendly_name)}</strong> : <code>${esc(brk)}</code> (${badge})</span>`;
+            })
+            .join(" &nbsp;·&nbsp; ");
+
+    box.innerHTML = `
+      <div style="font-size:0.85rem;line-height:1.6;">
+        <div>🎯 <strong>Cible Primaire active :</strong> <code class="mono">${esc(pri || "(non définie)")}:${port}</code> &nbsp;·&nbsp; <strong>Secours :</strong> <code class="mono">${esc(sec || "(aucun)")}${sec ? ":" + port : ""}</code></div>
+        <div>🗼 <strong>Liaison MQTT actuelle des Tours :</strong> ${towersHtml}</div>
+      </div>
+    `;
+  }
+
+  if (!netPolicyFormDirty) {
+    const priEl = document.getElementById("netBrokerPrimary");
+    const secEl = document.getElementById("netBrokerSecondary");
+    const prtEl = document.getElementById("netBrokerPort");
+    if (priEl) priEl.value = pri;
+    if (secEl) secEl.value = sec;
+    if (prtEl) prtEl.value = String(port);
+  }
 }
 
 function generateRandomHexPin32WithHexLetter() {
@@ -1105,7 +1164,7 @@ function renderHealthAndDiagnostics() {
             <strong>🖥️ Hôte Serveur &amp; Contrôleur — ${esc(host.model || "Serveur")}</strong>
             <span class="muted mono" style="margin-left:8px;font-size:0.78rem;">${esc(host.os || "")} · Python ${esc(host.python || "")}</span>
           </div>
-          <span class="state-pill MANAGED">Console v0.2.7 · PID ${esc(svc.pid ?? "—")}</span>
+          <span class="state-pill MANAGED">Console v0.2.8 · PID ${esc(svc.pid ?? "—")}</span>
         </div>
         <div class="sixback-tiles">
           <div class="sb-tile">
@@ -1232,7 +1291,7 @@ function renderHealthAndDiagnostics() {
             <div class="sb-tile">
               <span class="sb-tile-label">WI-FI &amp; RECONNEXIONS</span>
               <span class="sb-tile-val ${rssiCls}">${wRssi != null ? `${wRssi} dBm` : "—"}</span>
-              <span class="sb-tile-sub">${esc(nt.wifi_ssid || cfg.active_wifi_ssid || "—")} · Wi-Fi:${nt.wifi_disconnects ?? "—"} / MQTT:${nt.mqtt_disconnects ?? "—"}</span>
+              <span class="sb-tile-sub">${esc(nt.wifi_ssid || cfg.active_wifi_ssid || "—")} &rarr; ${esc(nt.broker || cfg.broker || "—")} · Wi-Fi:${nt.wifi_disconnects ?? "—"} / MQTT:${nt.mqtt_disconnects ?? "—"}</span>
             </div>
             <div class="sb-tile">
               <span class="sb-tile-label">SESSIONS GATT TOUR</span>
@@ -1386,6 +1445,7 @@ function applySnapshot(snap) {
   renderTowers();
   renderRecommendations();
   renderSecurityPinStatus();
+  renderNetworkBrokerStatusAndForm();
   populatePolicyFormIfClean();
   renderHealthAndDiagnostics();
   if (currentEditingPlugUid) {
@@ -1811,6 +1871,27 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("auditPillarFilter").addEventListener("change", loadAuditEvents);
   document.getElementById("btnRefreshAudit").addEventListener("click", loadAuditEvents);
+
+  // Formulaire Routage Broker LAN (BKL-009)
+  const netPolForm = document.getElementById("networkPolicyForm");
+  netPolForm?.addEventListener("input", () => {
+    netPolicyFormDirty = true;
+  });
+  netPolForm?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      await apiPost("/api/policies/network", {
+        broker_primary_host: document.getElementById("netBrokerPrimary").value.trim(),
+        broker_secondary_host: document.getElementById("netBrokerSecondary").value.trim(),
+        broker_port: Number(document.getElementById("netBrokerPort").value),
+      });
+      netPolicyFormDirty = false;
+      showToast("Politique réseau Broker enregistrée sur MQTT (Retained) et poussée aux Tours.");
+      loadAuditEvents();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
 
   // Onglet Santé & Sondes (BKL-013)
   const obsForm = document.getElementById("obsPolicyForm");

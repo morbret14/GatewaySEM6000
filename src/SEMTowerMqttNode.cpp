@@ -1,7 +1,7 @@
 /**
  * @file SEMTowerMqttNode.cpp
- * @brief Implémentation de SEMTowerMqttNode v0.2.7 (Élimination dépassement de pile loopTask par tampons statiques Core 1, sonde stack_min_free_b & clear_crashes NVS).
- * @version 0.2.7
+ * @brief Implémentation de SEMTowerMqttNode v0.2.8 (Sélection Broker MQTT multi-interfaces Primaire Ethernet / Secours Wi-Fi par sonde TCP, bascule à chaud & failback BKL-009).
+ * @version 0.2.8
  * @requires SEM6000Device >= v0.4.1
  * @requires ManagedSEM6000 >= v0.2.5
  * @requires SEMControlTower >= v0.3.3
@@ -15,9 +15,12 @@
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
 #include <mdns.h>
 #include <esp_mac.h>
 #include <esp_system.h>
+#include <cerrno>
 #include <ctime>
 #include <cstring>
 #include <cstdio>
@@ -41,11 +44,11 @@ private:
 
 static const char* NVS_TOWER_NS = "tower_cfg";
 static uint8_t s_otaChunk[2048];
-static char    s_healthJsonBuf[2880];
+static char    s_healthJsonBuf[3072];
 
 // Tampons de sérialisation statiques Core 1 (évitent > 5.5 Ko d'empilement sur la pile loopTask lors des rafales MQTT Retained)
 static char                s_autoDiscPayloadBuf[820];
-static char                s_cfgJsonBuf[832];
+static char                s_cfgJsonBuf[1088];
 static char                s_activePoolJsonBuf[1088];
 static char                s_telJsonBuf[448];
 static char                s_scanJsonBuf[1792];
@@ -111,6 +114,12 @@ SEMTowerMqttNode::SEMTowerMqttNode(SEMControlTower& tower)
       m_lastTelemetryPubMs(0),
       m_lastHealthPubMs(0),
       m_lastWifiCheckMs(0),
+      m_pendingBrokerSwitch(false),
+      m_pendingBrokerSwitchAtMs(0),
+      m_pendingBrokerTargetPort(1883),
+      m_mqttDisconnectedSinceMs(0),
+      m_lastBrokerFailbackCheckMs(0),
+      m_brokerFailoverAttempts(0),
       m_bootProbeRecorded(false),
       m_bootCount(0),
       m_crashCount(0),
@@ -134,6 +143,9 @@ SEMTowerMqttNode::SEMTowerMqttNode(SEMControlTower& tower)
     memset(m_mqttUser, 0, sizeof(m_mqttUser));
     memset(m_mqttPass, 0, sizeof(m_mqttPass));
     memset(m_brokerHost, 0, sizeof(m_brokerHost));
+    memset(m_brokerPrimaryHost, 0, sizeof(m_brokerPrimaryHost));
+    memset(m_brokerSecondaryHost, 0, sizeof(m_brokerSecondaryHost));
+    memset(m_pendingBrokerTargetHost, 0, sizeof(m_pendingBrokerTargetHost));
     memset(m_topicCmdOtaSub, 0, sizeof(m_topicCmdOtaSub));
     memset(m_topicOtaStatusPub, 0, sizeof(m_topicOtaStatusPub));
     memset(m_topicHealthPub, 0, sizeof(m_topicHealthPub));
@@ -280,9 +292,11 @@ void SEMTowerMqttNode::loadOrSeedNvsConfig(const SEMTowerBootstrapSeed& seed) {
         prefs.getString("w_ssid2", m_wifiSsid2, sizeof(m_wifiSsid2));
         prefs.getString("w_pass2", m_wifiPass2, sizeof(m_wifiPass2));
 
-        prefs.getString("m_user",  m_mqttUser,   sizeof(m_mqttUser));
-        prefs.getString("m_pass",  m_mqttPass,   sizeof(m_mqttPass));
-        prefs.getString("m_host",  m_brokerHost, sizeof(m_brokerHost));
+        prefs.getString("m_user",  m_mqttUser,            sizeof(m_mqttUser));
+        prefs.getString("m_pass",  m_mqttPass,            sizeof(m_mqttPass));
+        prefs.getString("m_host",  m_brokerHost,          sizeof(m_brokerHost));
+        prefs.getString("m_bpri",  m_brokerPrimaryHost,   sizeof(m_brokerPrimaryHost));
+        prefs.getString("m_bsec",  m_brokerSecondaryHost, sizeof(m_brokerSecondaryHost));
         m_brokerPort = prefs.getUShort("m_port", 1883);
 
         uint32_t savedPollSec = prefs.getULong("poll_s", 0);
@@ -346,6 +360,8 @@ void SEMTowerMqttNode::saveNvsConfig() {
     prefs.putString("m_user",  m_mqttUser);
     prefs.putString("m_pass",  m_mqttPass);
     prefs.putString("m_host",  m_brokerHost);
+    prefs.putString("m_bpri",  m_brokerPrimaryHost);
+    prefs.putString("m_bsec",  m_brokerSecondaryHost);
     prefs.putUShort("m_port",  m_brokerPort);
     prefs.putULong("poll_s",   m_tower.getNominalPollPeriodMs() / 1000UL);
     prefs.putULong("sil_s",    m_tower.getAdvSilenceThresholdMs() / 1000UL);
@@ -437,6 +453,101 @@ bool SEMTowerMqttNode::syncNtpMonotonic() {
     return false;
 }
 
+bool SEMTowerMqttNode::probeBrokerTcpReachable(const char* host, uint16_t port, uint32_t timeoutMs) {
+    if (!host || host[0] == '\0' || port == 0) return false;
+    if (strcasecmp(host, "127.0.0.1") == 0 || strcasecmp(host, "localhost") == 0 || strcmp(host, "::1") == 0) {
+        return false;
+    }
+
+    struct sockaddr_in sin = {};
+    sin.sin_family = AF_INET;
+    sin.sin_port   = htons(port);
+
+    if (lwip_inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
+        struct addrinfo hints = {};
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        if (lwip_getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) {
+            return false;
+        }
+        const struct sockaddr_in* resolved = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+        sin.sin_addr = resolved->sin_addr;
+        lwip_freeaddrinfo(res);
+    }
+
+    int fd = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return false;
+
+    int flags = lwip_fcntl(fd, F_GETFL, 0);
+    lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    bool ok = false;
+    int rc = lwip_connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin));
+    if (rc == 0) {
+        ok = true;
+    } else if (errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv = {};
+        tv.tv_sec  = (long)(timeoutMs / 1000UL);
+        tv.tv_usec = (long)((timeoutMs % 1000UL) * 1000UL);
+        int sel = lwip_select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (sel > 0 && FD_ISSET(fd, &wfds)) {
+            int soErr = -1;
+            socklen_t errLen = sizeof(soErr);
+            if (lwip_getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0 && soErr == 0) {
+                ok = true;
+            }
+        }
+    }
+
+    lwip_close(fd);
+    return ok;
+}
+
+const char* SEMTowerMqttNode::getActiveBrokerSlotLabel() const {
+    if (m_brokerPrimaryHost[0] != '\0' && strcasecmp(m_brokerHost, m_brokerPrimaryHost) == 0) {
+        return "primary";
+    }
+    if (m_brokerSecondaryHost[0] != '\0' && strcasecmp(m_brokerHost, m_brokerSecondaryHost) == 0) {
+        return "secondary";
+    }
+    if (m_brokerDiscoveredViaMdns) {
+        return "mdns";
+    }
+    return "cache";
+}
+
+bool SEMTowerMqttNode::switchActiveBrokerCleanly(const char* newHost, uint16_t newPort, bool viaMdns) {
+    if (!newHost || newHost[0] == '\0') return false;
+    uint16_t effPort = (newPort > 0) ? newPort : 1883;
+
+    // Basculer m_mqttConnected à false AVANT l'arrêt volontaire du client afin de ne pas compter une coupure anormale
+    m_mqttConnected             = false;
+    m_onConnectBootstrapPending = false;
+    if (m_mqttClient) {
+        esp_mqtt_client_stop(m_mqttClient);
+        esp_mqtt_client_destroy(m_mqttClient);
+        m_mqttClient = nullptr;
+    }
+
+    memset(m_brokerHost, 0, sizeof(m_brokerHost));
+    strncpy(m_brokerHost, newHost, sizeof(m_brokerHost) - 1);
+    m_brokerPort              = effPort;
+    m_brokerDiscoveredViaMdns = viaMdns;
+    saveNvsConfig();
+
+    uint32_t nowMs = millis();
+    m_mqttDisconnectedSinceMs   = nowMs;
+    m_lastBrokerFailbackCheckMs = nowMs;
+
+    Serial.printf("  🔀 [MQTT BROKER] Bascule active sur %s:%u (slot=%s)\n",
+                  m_brokerHost, (unsigned)m_brokerPort, getActiveBrokerSlotLabel());
+    return startMqttClient();
+}
+
 bool SEMTowerMqttNode::discoverMqttBrokerMdns(char* outHost, size_t hostMaxLen, uint16_t& outPort) {
     if (mdns_init() != ESP_OK) {
         Serial.println("  ⚠️ Impossible d'initialiser le service mDNS natif ESP-IDF.");
@@ -444,35 +555,85 @@ bool SEMTowerMqttNode::discoverMqttBrokerMdns(char* outHost, size_t hostMaxLen, 
     }
     mdns_hostname_set(m_towerUid);
 
+    char candidates[6][20];
+    uint16_t candPorts[6];
+    size_t candCount = 0;
+
     const char* servicesToTry[2] = { "_sem6000-mqtt", "_mqtt" };
-    for (int s = 0; s < 2; s++) {
-        for (int attempt = 1; attempt <= 2; attempt++) {
+    for (int s = 0; s < 2 && candCount == 0; s++) {
+        for (int attempt = 1; attempt <= 2 && candCount == 0; attempt++) {
             Serial.printf("  [mDNS] Recherche du service %s._tcp (essai %d/2)...\n", servicesToTry[s], attempt);
             mdns_result_t* results = nullptr;
             esp_err_t err = mdns_query_ptr(servicesToTry[s], "_tcp", 3000, 10, &results);
             if (err == ESP_OK && results != nullptr) {
                 for (mdns_result_t* r = results; r != nullptr; r = r->next) {
+                    uint16_t port = (r->port > 0) ? r->port : 1883;
                     for (mdns_ip_addr_t* a = r->addr; a != nullptr; a = a->next) {
                         if (a->addr.type == MDNS_IP_PROTOCOL_V4 && a->addr.u_addr.ip4.addr != 0) {
-                            IPAddress brokerIp(a->addr.u_addr.ip4.addr);
-                            uint16_t  port = (r->port > 0) ? r->port : 1883;
-                            snprintf(outHost, hostMaxLen, "%u.%u.%u.%u",
-                                     (unsigned)brokerIp[0], (unsigned)brokerIp[1],
-                                     (unsigned)brokerIp[2], (unsigned)brokerIp[3]);
-                            outPort = port;
-                            Serial.printf("  ✅ Broker MQTT découvert par mDNS (%s._tcp) -> %s:%u\n",
-                                          servicesToTry[s], outHost, (unsigned)outPort);
-                            mdns_query_results_free(results);
-                            return true;
+                            IPAddress ip(a->addr.u_addr.ip4.addr);
+                            char ipStr[20];
+                            snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u",
+                                     (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3]);
+                            bool dup = false;
+                            for (size_t c = 0; c < candCount; c++) {
+                                if (strcmp(candidates[c], ipStr) == 0) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup && candCount < 6) {
+                                strncpy(candidates[candCount], ipStr, sizeof(candidates[0]) - 1);
+                                candidates[candCount][sizeof(candidates[0]) - 1] = '\0';
+                                candPorts[candCount] = port;
+                                candCount++;
+                            }
                         }
                     }
                 }
                 mdns_query_results_free(results);
             }
-            delay(250);
+            if (candCount == 0) {
+                delay(250);
+            }
         }
     }
-    return false;
+
+    if (candCount == 0) return false;
+
+    // 1. Si l'hôte primaire NVS figure parmi les IP mDNS annoncées et répond en TCP, le privilégier immédiatement
+    if (m_brokerPrimaryHost[0] != '\0') {
+        for (size_t c = 0; c < candCount; c++) {
+            if (strcasecmp(candidates[c], m_brokerPrimaryHost) == 0 &&
+                probeBrokerTcpReachable(candidates[c], candPorts[c], 750UL)) {
+                strncpy(outHost, candidates[c], hostMaxLen - 1);
+                outHost[hostMaxLen - 1] = '\0';
+                outPort = candPorts[c];
+                Serial.printf("  ✅ Broker MQTT primaire confirmé via mDNS+TCP -> %s:%u\n",
+                              outHost, (unsigned)outPort);
+                return true;
+            }
+        }
+    }
+
+    // 2. Sinon, tester séquentiellement en TCP chaque IPv4 annoncée par mDNS
+    for (size_t c = 0; c < candCount; c++) {
+        if (probeBrokerTcpReachable(candidates[c], candPorts[c], 750UL)) {
+            strncpy(outHost, candidates[c], hostMaxLen - 1);
+            outHost[hostMaxLen - 1] = '\0';
+            outPort = candPorts[c];
+            Serial.printf("  ✅ Broker MQTT découvert par mDNS+TCP (%u candidat(s)) -> %s:%u\n",
+                          (unsigned)candCount, outHost, (unsigned)outPort);
+            return true;
+        }
+    }
+
+    // 3. Ultime repli sur le premier candidat mDNS même si la sonde rapide a expiré
+    strncpy(outHost, candidates[0], hostMaxLen - 1);
+    outHost[hostMaxLen - 1] = '\0';
+    outPort = candPorts[0];
+    Serial.printf("  ℹ️ Broker MQTT retenu depuis mDNS (sans confirmation sonde TCP) -> %s:%u\n",
+                  outHost, (unsigned)outPort);
+    return true;
 }
 
 bool SEMTowerMqttNode::startMqttClient() {
@@ -604,22 +765,63 @@ bool SEMTowerMqttNode::begin(const SEMTowerBootstrapSeed& seed) {
 
     syncNtpMonotonic();
 
-    char discoveredIp[64] = {0};
-    uint16_t discoveredPort = 1883;
-    if (discoverMqttBrokerMdns(discoveredIp, sizeof(discoveredIp), discoveredPort)) {
-        m_brokerDiscoveredViaMdns = true;
-        if (strcmp(m_brokerHost, discoveredIp) != 0 || m_brokerPort != discoveredPort) {
-            strncpy(m_brokerHost, discoveredIp, sizeof(m_brokerHost) - 1);
-            m_brokerPort = discoveredPort;
+    uint16_t targetPort = (m_brokerPort > 0) ? m_brokerPort : 1883;
+    bool selected = false;
+
+    // 1. Priorité absolue à l'interface Broker Primaire (ex: Ethernet Gigabit .38) si déjà provisionnée en NVS
+    if (m_brokerPrimaryHost[0] != '\0' && probeBrokerTcpReachable(m_brokerPrimaryHost, targetPort, 800UL)) {
+        m_brokerDiscoveredViaMdns = false;
+        if (strcmp(m_brokerHost, m_brokerPrimaryHost) != 0 || m_brokerPort != targetPort) {
+            memset(m_brokerHost, 0, sizeof(m_brokerHost));
+            strncpy(m_brokerHost, m_brokerPrimaryHost, sizeof(m_brokerHost) - 1);
+            m_brokerPort = targetPort;
             saveNvsConfig();
         }
-    } else if (m_brokerHost[0] != '\0') {
-        Serial.printf("  ℹ️ mDNS sans réponse -> Repli sur le cache NVS du broker : %s:%u\n",
+        Serial.printf("  ✅ [BROKER] Interface Primaire joignable en TCP -> %s:%u\n",
                       m_brokerHost, (unsigned)m_brokerPort);
-    } else {
+        selected = true;
+    }
+    // 2. Repli immédiat sur l'interface Broker Secondaire (ex: Wi-Fi secours .58) si Primaire injoignable
+    else if (m_brokerSecondaryHost[0] != '\0' && probeBrokerTcpReachable(m_brokerSecondaryHost, targetPort, 800UL)) {
+        m_brokerDiscoveredViaMdns = false;
+        if (strcmp(m_brokerHost, m_brokerSecondaryHost) != 0 || m_brokerPort != targetPort) {
+            memset(m_brokerHost, 0, sizeof(m_brokerHost));
+            strncpy(m_brokerHost, m_brokerSecondaryHost, sizeof(m_brokerHost) - 1);
+            m_brokerPort = targetPort;
+            saveNvsConfig();
+        }
+        Serial.printf("  ⚠️ [BROKER] Primaire injoignable -> Repli TCP sur Secondaire %s:%u\n",
+                      m_brokerHost, (unsigned)m_brokerPort);
+        selected = true;
+    }
+
+    // 3. Découverte Zéro-Config mDNS (premier démarrage d'une Tour neuve ou changement d'adressage LAN)
+    if (!selected) {
+        char discoveredIp[64] = {0};
+        uint16_t discoveredPort = targetPort;
+        if (discoverMqttBrokerMdns(discoveredIp, sizeof(discoveredIp), discoveredPort)) {
+            m_brokerDiscoveredViaMdns = true;
+            if (strcmp(m_brokerHost, discoveredIp) != 0 || m_brokerPort != discoveredPort) {
+                memset(m_brokerHost, 0, sizeof(m_brokerHost));
+                strncpy(m_brokerHost, discoveredIp, sizeof(m_brokerHost) - 1);
+                m_brokerPort = discoveredPort;
+                saveNvsConfig();
+            }
+            selected = true;
+        } else if (m_brokerHost[0] != '\0') {
+            Serial.printf("  ℹ️ mDNS sans réponse -> Repli sur le cache NVS du broker : %s:%u\n",
+                          m_brokerHost, (unsigned)m_brokerPort);
+            selected = true;
+        }
+    }
+
+    if (!selected) {
         return false;
     }
 
+    uint32_t nowMs = millis();
+    m_mqttDisconnectedSinceMs   = nowMs;
+    m_lastBrokerFailbackCheckMs = nowMs;
     return startMqttClient();
 }
 
@@ -645,6 +847,7 @@ void SEMTowerMqttNode::mqttEventHandlerStatic(void* handlerArgs,
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdModeSub,      1);
             esp_mqtt_client_subscribe(self->m_mqttClient, self->m_topicCmdPollSecSub,   1);
             esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/policies/observability",   1);
+            esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/policies/network",         1);
             // Abonnements Pool dynamique & Prises SEM6000
             esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/plugs/+/hardware_config",  1);
             esp_mqtt_client_subscribe(self->m_mqttClient, "sem6000/plugs/+/energy_mirror",    1);
@@ -932,7 +1135,8 @@ void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
              "\"active_wifi_ssid\":\"%s\",\"active_wifi_slot\":\"%s\","
              "\"wifi_primary_ssid\":\"%s\",\"wifi_secondary_configured\":%s,"
              "\"wifi_secondary_ssid\":\"%s\",\"wifi_preferred\":\"%s\","
-             "\"ip\":\"%u.%u.%u.%u\",\"broker\":\"%s:%u\",\"mdns_discovered\":%s}",
+             "\"ip\":\"%u.%u.%u.%u\",\"broker\":\"%s:%u\",\"broker_slot\":\"%s\","
+             "\"broker_primary\":\"%s\",\"broker_secondary\":\"%s\",\"mdns_discovered\":%s}",
              m_towerUid,
              m_friendlyName,
              SEM_TOWER_MQTT_NODE_VERSION_STR,
@@ -952,6 +1156,9 @@ void SEMTowerMqttNode::publishEffectiveConfigSnapshot() {
              prefSlot,
              (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3],
              m_brokerHost, (unsigned)m_brokerPort,
+             getActiveBrokerSlotLabel(),
+             m_brokerPrimaryHost,
+             m_brokerSecondaryHost,
              m_brokerDiscoveredViaMdns ? "true" : "false");
 
     esp_mqtt_client_publish(m_mqttClient, m_topicConfigCurrentPub, s_cfgJsonBuf, 0, 1, 1);
@@ -1144,6 +1351,7 @@ void SEMTowerMqttNode::publishHealthReport() {
         "\"heap\":{\"free_b\":%lu,\"min_free_b\":%lu,\"total_b\":%lu,\"largest_block_b\":%lu,\"frag_pct\":%.1f,"
         "\"psram_free_b\":%lu,\"psram_total_b\":%lu,\"stack_min_free_b\":%lu},"
         "\"net\":{\"wifi_rssi\":%ld,\"wifi_ssid\":\"%s\",\"wifi_slot\":\"%s\","
+        "\"broker\":\"%s:%u\",\"broker_slot\":\"%s\","
         "\"wifi_disconnects\":%lu,\"mqtt_disconnects\":%lu},"
         "\"gatt\":{\"sessions_total\":%lu,\"ok_total\":%lu,\"fail_total\":%lu,\"skipped_silent\":%lu},"
         "\"learning_active\":%s,\"plugs_l1\":[",
@@ -1168,6 +1376,9 @@ void SEMTowerMqttNode::publishHealthReport() {
         (long)wifiRssi,
         m_activeWifiSsid,
         activeSlot,
+        m_brokerHost,
+        (unsigned)m_brokerPort,
+        getActiveBrokerSlotLabel(),
         (unsigned long)m_wifiDisconnectCount,
         (unsigned long)m_mqttDisconnectCount,
         (unsigned long)scanStats.gattSessionCount,
@@ -1244,6 +1455,64 @@ void SEMTowerMqttNode::publishHealthReport() {
 
     snprintf(s_healthJsonBuf + pos, sizeof(s_healthJsonBuf) - pos, "]}");
     esp_mqtt_client_publish(m_mqttClient, m_topicHealthPub, s_healthJsonBuf, 0, 0, 1);
+}
+
+void SEMTowerMqttNode::handleNetworkPolicyUpdate(const char* jsonStr) {
+    if (!jsonStr || jsonStr[0] == '\0') return;
+
+    char pri[64] = {0};
+    char sec[64] = {0};
+    bool hasPri = extractJsonString(jsonStr, "broker_primary_host", pri, sizeof(pri));
+    bool hasSec = extractJsonString(jsonStr, "broker_secondary_host", sec, sizeof(sec));
+    uint32_t pVal = 0;
+    bool hasPort = extractJsonUint32(jsonStr, "broker_port", pVal);
+
+    if (strcasecmp(pri, "127.0.0.1") == 0 || strcasecmp(pri, "localhost") == 0 || strcmp(pri, "::1") == 0) {
+        pri[0] = '\0';
+    }
+    if (strcasecmp(sec, "127.0.0.1") == 0 || strcasecmp(sec, "localhost") == 0 || strcmp(sec, "::1") == 0) {
+        sec[0] = '\0';
+    }
+
+    bool changed = false;
+    if (hasPri && strcmp(m_brokerPrimaryHost, pri) != 0) {
+        memset(m_brokerPrimaryHost, 0, sizeof(m_brokerPrimaryHost));
+        strncpy(m_brokerPrimaryHost, pri, sizeof(m_brokerPrimaryHost) - 1);
+        changed = true;
+    }
+    if (hasSec && strcmp(m_brokerSecondaryHost, sec) != 0) {
+        memset(m_brokerSecondaryHost, 0, sizeof(m_brokerSecondaryHost));
+        strncpy(m_brokerSecondaryHost, sec, sizeof(m_brokerSecondaryHost) - 1);
+        changed = true;
+    }
+
+    uint16_t targetPort = m_brokerPort;
+    if (hasPort && pVal >= 1UL && pVal <= 65535UL) {
+        targetPort = (uint16_t)pVal;
+    }
+
+    if (changed) {
+        saveNvsConfig();
+        Serial.printf("  🌐 [POLICY NETWORK] Cibles Broker LAN enregistrées en NVS : Primaire=\"%s\" | Secours=\"%s\" | Port=%u\n",
+                      m_brokerPrimaryHost[0] ? m_brokerPrimaryHost : "(aucun)",
+                      m_brokerSecondaryHost[0] ? m_brokerSecondaryHost : "(aucun)",
+                      (unsigned)targetPort);
+        publishEffectiveConfigSnapshot();
+    }
+
+    // Si une IP Primaire est définie et que la Tour est actuellement connectée sur une autre interface (ex. Wi-Fi .58),
+    // programmer une sonde TCP + bascule propre vers l'Ethernet Primaire (.38) dans tick() !
+    if (m_brokerPrimaryHost[0] != '\0' &&
+        (strcasecmp(m_brokerHost, m_brokerPrimaryHost) != 0 || m_brokerPort != targetPort)) {
+        memset(m_pendingBrokerTargetHost, 0, sizeof(m_pendingBrokerTargetHost));
+        strncpy(m_pendingBrokerTargetHost, m_brokerPrimaryHost, sizeof(m_pendingBrokerTargetHost) - 1);
+        m_pendingBrokerTargetPort = targetPort;
+        m_pendingBrokerSwitch     = true;
+        m_pendingBrokerSwitchAtMs = millis() + 400UL;
+        Serial.printf("  🔀 [POLICY NETWORK] Tour sur %s:%u != Primaire %s:%u -> sonde TCP & bascule programmées...\n",
+                      m_brokerHost, (unsigned)m_brokerPort,
+                      m_pendingBrokerTargetHost, (unsigned)m_pendingBrokerTargetPort);
+    }
 }
 
 void SEMTowerMqttNode::handleObservabilityPolicyUpdate(const char* jsonStr) {
@@ -2436,6 +2705,10 @@ void SEMTowerMqttNode::processIncomingMessage(const RxMqttMessage& msg) {
         handleObservabilityPolicyUpdate(msg.payload);
         return;
     }
+    if (strcmp(msg.topic, "sem6000/policies/network") == 0) {
+        handleNetworkPolicyUpdate(msg.payload);
+        return;
+    }
     if (strcmp(msg.topic, m_topicAssignedPoolSub) == 0) {
         handleAssignedPoolUpdate(msg.payload);
         return;
@@ -2494,6 +2767,21 @@ void SEMTowerMqttNode::tick() {
         }
     }
 
+    if (m_pendingBrokerSwitch && (int32_t)(nowMs - m_pendingBrokerSwitchAtMs) >= 0) {
+        m_pendingBrokerSwitch = false;
+        if (isWifiConnected() && m_pendingBrokerTargetHost[0] != '\0') {
+            if (probeBrokerTcpReachable(m_pendingBrokerTargetHost, m_pendingBrokerTargetPort, 800UL)) {
+                switchActiveBrokerCleanly(m_pendingBrokerTargetHost, m_pendingBrokerTargetPort, false);
+                return;
+            } else {
+                Serial.printf("  ⚠️ [POLICY NETWORK] Cible primaire %s:%u non joignable en TCP -> maintien sur %s:%u (nouvel essai dans 5 min).\n",
+                              m_pendingBrokerTargetHost, (unsigned)m_pendingBrokerTargetPort,
+                              m_brokerHost, (unsigned)m_brokerPort);
+                m_lastBrokerFailbackCheckMs = millis();
+            }
+        }
+    }
+
     // 1. Surveillance périodique de la liaison Wi-Fi (bascule Primaire <-> Secondaire en cas de perte)
     if ((nowMs - m_lastWifiCheckMs) >= WIFI_RECHECK_PERIOD_MS) {
         m_lastWifiCheckMs = nowMs;
@@ -2506,6 +2794,62 @@ void SEMTowerMqttNode::tick() {
             connectWifiResilient();
         } else {
             m_wifiWasConnected = true;
+        }
+    }
+
+    // 1-bis. Failover & Failback automatiques multi-interfaces du Broker MQTT (BKL-009 : Ethernet Primaire <-> Wi-Fi Secours)
+    if (m_mqttConnected) {
+        m_mqttDisconnectedSinceMs = nowMs;
+        m_brokerFailoverAttempts  = 0;
+
+        // Failback périodique (5 min) : si la Tour tourne sur Secours/mDNS (.58), vérifier si Primaire (.38) est revenu
+        if (isWifiConnected() &&
+            m_brokerPrimaryHost[0] != '\0' &&
+            strcasecmp(m_brokerHost, m_brokerPrimaryHost) != 0 &&
+            (nowMs - m_lastBrokerFailbackCheckMs) >= BROKER_FAILBACK_CHECK_MS) {
+            m_lastBrokerFailbackCheckMs = nowMs;
+            if (probeBrokerTcpReachable(m_brokerPrimaryHost, m_brokerPort, 750UL)) {
+                Serial.printf("  🔄 [MQTT FAILBACK] Interface Primaire %s:%u de nouveau joignable -> retour sur Ethernet !\n",
+                              m_brokerPrimaryHost, (unsigned)m_brokerPort);
+                switchActiveBrokerCleanly(m_brokerPrimaryHost, m_brokerPort, false);
+                return;
+            }
+        }
+    } else if (isWifiConnected() && (nowMs - m_mqttDisconnectedSinceMs) >= BROKER_FAILOVER_TIMEOUT_MS) {
+        m_mqttDisconnectedSinceMs = nowMs;
+        m_brokerFailoverAttempts++;
+
+        const char* alt1 = nullptr;
+        const char* alt2 = nullptr;
+        if (m_brokerPrimaryHost[0] != '\0' && strcasecmp(m_brokerHost, m_brokerPrimaryHost) != 0) {
+            alt1 = m_brokerPrimaryHost;
+            if (m_brokerSecondaryHost[0] != '\0' && strcasecmp(m_brokerSecondaryHost, m_brokerPrimaryHost) != 0) {
+                alt2 = m_brokerSecondaryHost;
+            }
+        } else if (m_brokerSecondaryHost[0] != '\0' && strcasecmp(m_brokerHost, m_brokerSecondaryHost) != 0) {
+            alt1 = m_brokerSecondaryHost;
+            if (m_brokerPrimaryHost[0] != '\0') {
+                alt2 = m_brokerPrimaryHost;
+            }
+        }
+
+        if (alt1 && probeBrokerTcpReachable(alt1, m_brokerPort, 800UL)) {
+            Serial.printf("  ⚠️ [MQTT FAILOVER] Broker %s muet depuis 25s -> bascule automatique sur %s:%u !\n",
+                          m_brokerHost, alt1, (unsigned)m_brokerPort);
+            switchActiveBrokerCleanly(alt1, m_brokerPort, false);
+            return;
+        } else if (alt2 && probeBrokerTcpReachable(alt2, m_brokerPort, 800UL)) {
+            Serial.printf("  ⚠️ [MQTT FAILOVER] Bascule sur %s:%u !\n", alt2, (unsigned)m_brokerPort);
+            switchActiveBrokerCleanly(alt2, m_brokerPort, false);
+            return;
+        } else if (m_brokerFailoverAttempts >= 2) {
+            char mdnsIp[64] = {0};
+            uint16_t mdnsPort = m_brokerPort;
+            if (discoverMqttBrokerMdns(mdnsIp, sizeof(mdnsIp), mdnsPort) &&
+                (strcasecmp(mdnsIp, m_brokerHost) != 0 || mdnsPort != m_brokerPort)) {
+                switchActiveBrokerCleanly(mdnsIp, mdnsPort, true);
+                return;
+            }
         }
     }
 

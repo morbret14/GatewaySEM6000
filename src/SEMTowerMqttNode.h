@@ -1,6 +1,6 @@
 /**
  * @file SEMTowerMqttNode.h
- * @brief Couche 3 Réseau (v0.2.5) : Nœud réseau autonome d'une SEMControlTower :
+ * @brief Couche 3 Réseau (v0.2.8) : Nœud réseau autonome d'une SEMControlTower :
  *          1. Génération automatique de l'UID technique immuable depuis la MAC matérielle (sem_tower_XXXXXX),
  *             utilisé comme nom d'affichage au bootstrap puis comme clé interne invariante (unique_id) après
  *             personnalisation du nom humain (friendly_name) via MQTT.
@@ -22,7 +22,7 @@
  *   - Zéro allocation dynamique dans tick(), notifyTowerEvent() ni dans le callback MQTT.
  *   - File circulaire protégée par portMUX_TYPE (RAII en SRAM interne) entre la tâche MQTT ESP-IDF et loop().
  *
- * @version 0.2.7
+ * @version 0.2.8
  * @requires SEM6000Device >= v0.4.1 (SEM6000_DEVICE_VERSION_HEX >= 0x000401)
  * @requires ManagedSEM6000 >= v0.2.5 (MANAGED_SEM6000_VERSION_HEX >= 0x000205)
  * @requires SEMControlTower >= v0.3.3 (SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303)
@@ -38,10 +38,10 @@
 #include "SEMControlTower.h"
 
 static_assert(SEM_CONTROL_TOWER_VERSION_HEX >= 0x000303,
-              "SEMTowerMqttNode v0.2.7 requiert SEMControlTower >= v0.3.3");
+              "SEMTowerMqttNode v0.2.8 requiert SEMControlTower >= v0.3.3");
 
-#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.7"
-#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000207
+#define SEM_TOWER_MQTT_NODE_VERSION_STR "0.2.8"
+#define SEM_TOWER_MQTT_NODE_VERSION_HEX 0x000208
 
 struct SEMTowerBootstrapSeed {
     const char* wifiPrimarySsid;
@@ -114,6 +114,8 @@ private:
     static const uint32_t TELEMETRY_PUBLISH_PERIOD_MS = 20000UL;
     static const uint32_t HEALTH_PUBLISH_PERIOD_MS    = 60000UL;
     static const uint32_t WIFI_RECHECK_PERIOD_MS      = 15000UL;
+    static const uint32_t BROKER_FAILOVER_TIMEOUT_MS  = 25000UL;
+    static const uint32_t BROKER_FAILBACK_CHECK_MS    = 300000UL;
 
     struct RxMqttMessage {
         bool used;
@@ -172,6 +174,8 @@ private:
     char     m_mqttUser[33];
     char     m_mqttPass[65];
     char     m_brokerHost[64];
+    char     m_brokerPrimaryHost[64];
+    char     m_brokerSecondaryHost[64];
     uint16_t m_brokerPort;
     bool     m_brokerDiscoveredViaMdns;
 
@@ -211,6 +215,13 @@ private:
     uint32_t      m_lastTelemetryPubMs;
     uint32_t      m_lastHealthPubMs;
     uint32_t      m_lastWifiCheckMs;
+    bool          m_pendingBrokerSwitch;
+    uint32_t      m_pendingBrokerSwitchAtMs;
+    char          m_pendingBrokerTargetHost[64];
+    uint16_t      m_pendingBrokerTargetPort;
+    uint32_t      m_mqttDisconnectedSinceMs;
+    uint32_t      m_lastBrokerFailbackCheckMs;
+    uint8_t       m_brokerFailoverAttempts;
 
     // Sondes boîte noire & observabilité (BKL-013)
     bool              m_bootProbeRecorded;
@@ -244,6 +255,10 @@ private:
     bool connectWifiResilient();
     bool syncNtpMonotonic();
     bool discoverMqttBrokerMdns(char* outHost, size_t hostMaxLen, uint16_t& outPort);
+    static bool probeBrokerTcpReachable(const char* host, uint16_t port, uint32_t timeoutMs = 750UL);
+    bool switchActiveBrokerCleanly(const char* newHost, uint16_t newPort, bool viaMdns);
+    const char* getActiveBrokerSlotLabel() const;
+    void handleNetworkPolicyUpdate(const char* jsonStr);
     bool startMqttClient();
 
     void enqueueIncomingMessageFromIsrTask(const char* topic, int topicLen, const char* data, int dataLen, bool retained);

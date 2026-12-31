@@ -48,6 +48,23 @@ DEFAULT_OBSERVABILITY_POLICY: Dict[str, Any] = {
 }
 
 
+def derive_default_network_policy(broker_hosts: List[str], broker_port: int) -> Dict[str, Any]:
+    loopbacks = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+    lan_hosts: List[str] = []
+    for raw in broker_hosts:
+        h = str(raw or "").strip()
+        if h and h.lower() not in loopbacks and h not in lan_hosts:
+            lan_hosts.append(h)
+    return {
+        "schema_version": 1,
+        "updated_at": "",
+        "updated_by": "system_default",
+        "broker_primary_host": lan_hosts[0] if len(lan_hosts) >= 1 else "",
+        "broker_secondary_host": lan_hosts[1] if len(lan_hosts) >= 2 else "",
+        "broker_port": int(broker_port or 1883),
+    }
+
+
 DEFAULT_GLOBAL_POLICY: Dict[str, Any] = {
     "schema_version": 1,
     "updated_at": "",
@@ -210,6 +227,8 @@ class SEMNetworkController:
         self._policy_seen_on_broker: bool = False
         self.observability_policy: Dict[str, Any] = copy.deepcopy(DEFAULT_OBSERVABILITY_POLICY)
         self._obs_policy_seen_on_broker: bool = False
+        self.network_policy: Dict[str, Any] = derive_default_network_policy(self.broker_hosts, self.broker_port)
+        self._net_policy_seen_on_broker: bool = False
         self._started_ts: float = time.time()
         self._mqtt_disconnect_count: int = 0
         self._had_mqtt_once: bool = False
@@ -294,6 +313,15 @@ class SEMNetworkController:
                             obs_copy = copy.deepcopy(self.observability_policy)
                         self._publish_json("sem6000/policies/observability", obs_copy, retain=True)
 
+                    if not self._net_policy_seen_on_broker:
+                        with self._lock:
+                            self._net_policy_seen_on_broker = True
+                            if not self.network_policy.get("updated_at"):
+                                self.network_policy["updated_at"] = now_iso_local()
+                            net_copy = copy.deepcopy(self.network_policy)
+                        if net_copy.get("broker_primary_host") or net_copy.get("broker_secondary_host"):
+                            self._publish_json("sem6000/policies/network", net_copy, retain=True)
+
                     self._check_observability_ttl_expiration(now)
                     self._evaluate_recommendations_and_publish_matrix()
 
@@ -338,6 +366,7 @@ class SEMNetworkController:
                     ("sem6000/plugs/+/state/telemetry", 1),
                     ("sem6000/policies/global", 1),
                     ("sem6000/policies/observability", 1),
+                    ("sem6000/policies/network", 1),
                     ("sem6000/recommendations/+", 1),
                     ("sem6000/decisions/assignments/+", 1),
                 ]
@@ -399,6 +428,15 @@ class SEMNetworkController:
                 self._notify_sse("observability_updated")
                 return
 
+            # 3-ter. Politique Réseau Multi-Interfaces Broker (BKL-009) : sem6000/policies/network
+            if topic == "sem6000/policies/network" and raw:
+                data = json.loads(raw)
+                with self._lock:
+                    self._net_policy_seen_on_broker = True
+                    self.network_policy = self._merge_network_policy(data)
+                self._notify_sse("network_policy_updated")
+                return
+
             # 4. Recommandations : sem6000/recommendations/<rec_id>
             if len(parts) == 3 and parts[0] == "sem6000" and parts[1] == "recommendations":
                 rec_id = parts[2]
@@ -444,9 +482,11 @@ class SEMNetworkController:
                 "active_pool": [],
                 "unassigned_count": 0,
                 "last_seen_ts": 0.0,
+                "offline_since_ts": 0.0,
                 "observed_mode": "",
                 "observed_ble_active": None,
                 "observed_wifi_ssid": "",
+                "observed_broker": "",
                 "ota_status": {},
                 "health": {},
             }
@@ -530,6 +570,11 @@ class SEMNetworkController:
                 new_status = raw.lower() if raw else "offline"
                 t["status"] = new_status
                 t["last_seen_ts"] = now
+                if new_status == "offline":
+                    if prev_status != "offline" or not t.get("offline_since_ts"):
+                        t["offline_since_ts"] = now
+                else:
+                    t["offline_since_ts"] = 0.0
                 fname = t.get("friendly_name", tower_uid)
                 obs_m = str(t.get("observed_mode") or t.get("config_current", {}).get("operating_mode") or "")
                 if new_status == "online" and obs_m:
@@ -555,14 +600,25 @@ class SEMNetworkController:
             expected_tag = ""
             fname_for_log = tower_uid
             wifi_switch_ev = None
+            broker_switch_ev = None
             ota_done_ev = None
             with self._lock:
                 t = self._ensure_tower_slot(tower_uid)
+                prev_broker = str(t.get("observed_broker") or t.get("config_current", {}).get("broker") or "")
                 t["config_current"] = data
                 if data.get("friendly_name"):
                     t["friendly_name"] = str(data["friendly_name"])
                 fname_for_log = t.get("friendly_name", tower_uid)
                 t["last_seen_ts"] = now
+                new_broker = str(data.get("broker") or "").strip()
+                if new_broker:
+                    t["observed_broker"] = new_broker
+                    if not is_retained and prev_broker and prev_broker != new_broker:
+                        b_slot = str(data.get("broker_slot") or "?")
+                        broker_switch_ev = (
+                            f"Tour {fname_for_log} ({tower_uid}) : liaison MQTT basculée de {prev_broker} vers {new_broker} [interface : {b_slot}].",
+                            {"tower_uid": tower_uid, "previous_broker": prev_broker, "new_broker": new_broker, "broker_slot": b_slot},
+                        )
                 if not is_retained and t.get("ota_status", {}).get("state") == "rebooting":
                     fw_v = str(data.get("fw_version") or "?")
                     part_lbl = str(data.get("ota_partition") or "?")
@@ -637,6 +693,16 @@ class SEMNetworkController:
                     details=ota_done_ev[1],
                 )
                 self._publish_json("sem6000/events/governance", ev_o, retain=False)
+            if broker_switch_ev:
+                ev_brk = self.store.add_audit_event(
+                    pillar="OBSERVED",
+                    category="TOWER_BROKER_SWITCHED",
+                    actor=tower_uid,
+                    target_uid=tower_uid,
+                    summary_fr=broker_switch_ev[0],
+                    details=broker_switch_ev[1],
+                )
+                self._publish_json("sem6000/events/governance", ev_brk, retain=False)
             if should_autopush_pin and pin_hex_to_push:
                 self._publish_json(
                     f"sem6000/towers/{tower_uid}/cmd/pin",
@@ -1195,6 +1261,7 @@ class SEMNetworkController:
         ota_info = self.get_ota_catalog_info()
         with self._lock:
             obs_pol = copy.deepcopy(self.observability_policy)
+            net_pol = copy.deepcopy(self.network_policy)
             diag_cached = copy.deepcopy(self._last_diagnostics_state)
         exp_ep = int(obs_pol.get("learning_expires_epoch", 0) or 0)
         obs_pol["learning_remaining_s"] = max(0, int(exp_ep - now)) if (obs_pol.get("learning_active") and exp_ep > 0) else 0
@@ -1210,6 +1277,7 @@ class SEMNetworkController:
             "towers": towers_list,
             "plugs": plugs_out,
             "policy": policy,
+            "network_policy": net_pol,
             "observability_policy": obs_pol,
             "diagnostics": diag_cached,
             "recommendations": open_recs,
@@ -1228,11 +1296,14 @@ class SEMNetworkController:
     # ------------------------------------------------------------------
     def _evaluate_recommendations_and_publish_matrix(self) -> None:
         snap = self.build_network_snapshot()
+        now = time.time()
         policy = snap["policy"]
         radio_rules = policy.get("radio_rules", {})
+        lifecycle_rules = policy.get("lifecycle_rules", {})
         modes = policy.get("autonomy_modes", {})
         min_gain_db = float(radio_rules.get("handover_min_gain_db", 8.0))
         min_rssi = float(radio_rules.get("min_manageable_rssi_dbm", -90.0))
+        failover_grace_sec = max(15, int(lifecycle_rules.get("tower_offline_failover_sec", 180)))
 
         towers_by_uid = {t["tower_uid"]: t for t in snap["towers"]}
 
@@ -1273,11 +1344,18 @@ class SEMNetworkController:
 
             curr_tower = towers_by_uid.get(curr_t_uid)
             best_tower = towers_by_uid.get(best_t_uid)
-
-            # Cas A : La Tour porteuse est tombée (offline) et une autre Tour capte la prise >= -90 dBm
-            if (
+            off_since = float((curr_tower or {}).get("offline_since_ts") or 0.0)
+            offline_dur_s = max(0, int(now - off_since)) if (curr_tower and curr_tower.get("status") == "offline" and off_since > 0.0) else 0
+            tower_confirmed_down = bool(
                 curr_tower
                 and curr_tower.get("status") == "offline"
+                and off_since > 0.0
+                and (now - off_since) >= failover_grace_sec
+            )
+
+            # Cas A : La Tour porteuse est confirmée hors ligne (>= tower_offline_failover_sec) et une autre Tour capte la prise
+            if (
+                tower_confirmed_down
                 and best_tower
                 and best_t_uid != curr_t_uid
                 and modes.get("tower_crash_failover") != "DISABLED"
@@ -1294,23 +1372,22 @@ class SEMNetworkController:
                     score_current=0,
                     score_recommended=int(best_cell["score"]["total"]),
                     summary_fr=(
-                        f"Tour {curr_tower['friendly_name']} hors ligne : basculer {p['friendly_name']} "
+                        f"Tour {curr_tower['friendly_name']} hors ligne ({offline_dur_s} s) : basculer {p['friendly_name']} "
                         f"vers {best_tower['friendly_name']} ({best_cell['avg_rssi']} dBm)."
                     ),
                     explanation_fr=(
-                        f"La tour porteuse actuelle ({curr_tower['friendly_name']}) est signalée hors ligne (LWT), "
-                        f"tandis que {best_tower['friendly_name']} reçoit {p['friendly_name']} à "
+                        f"La tour porteuse actuelle ({curr_tower['friendly_name']}) est hors ligne (LWT) depuis {offline_dur_s} s "
+                        f"(>= délai de grâce {failover_grace_sec} s), tandis que {best_tower['friendly_name']} reçoit {p['friendly_name']} à "
                         f"{best_cell['avg_rssi']} dBm (>= {min_rssi:.0f} dBm, score {best_cell['score']['total']}/100)."
                     ),
                     policy_key="tower_crash_failover",
                     policy_mode=str(modes.get("tower_crash_failover", "RECOMMEND_ONLY")),
                 )
 
-            # Cas A-bis : La Tour porteuse est hors ligne, aucune Tour active ne capte la prise >= -90 dBm,
+            # Cas A-bis : La Tour porteuse est confirmée hors ligne (>= tower_offline_failover_sec), aucune Tour active ne capte la prise,
             #             MAIS une Tour connectée est en Sommeil (Réserve auto-réveillable) !
             elif (
-                curr_tower
-                and curr_tower.get("status") == "offline"
+                tower_confirmed_down
                 and not best_tower
                 and modes.get("tower_crash_failover") != "DISABLED"
             ):
@@ -2283,6 +2360,58 @@ class SEMNetworkController:
             self._publish_json("sem6000/events/governance", ev, retain=False)
             self._notify_sse("observability_updated")
 
+    def _merge_network_policy(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
+        merged = derive_default_network_policy(self.broker_hosts, self.broker_port)
+        loopbacks = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+        if "broker_primary_host" in incoming:
+            pri = str(incoming.get("broker_primary_host") or "").strip()[:63]
+            if pri.lower() in loopbacks:
+                raise ValueError("L'adresse Broker Primaire destinée aux Tours ESP32 ne peut pas être 127.0.0.1 / localhost.")
+            merged["broker_primary_host"] = pri
+        if "broker_secondary_host" in incoming:
+            sec = str(incoming.get("broker_secondary_host") or "").strip()[:63]
+            if sec.lower() in loopbacks:
+                raise ValueError("L'adresse Broker Secours destinée aux Tours ESP32 ne peut pas être 127.0.0.1 / localhost.")
+            merged["broker_secondary_host"] = sec
+        if "broker_port" in incoming and incoming.get("broker_port") is not None:
+            port = int(incoming["broker_port"])
+            if not (1 <= port <= 65535):
+                raise ValueError("Port TCP MQTT invalide (1..65535).")
+            merged["broker_port"] = port
+        for k in ("schema_version", "updated_at", "updated_by"):
+            if k in incoming:
+                merged[k] = incoming[k]
+        return merged
+
+    def update_network_policy(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            base = copy.deepcopy(self.network_policy)
+        incoming = copy.deepcopy(base)
+        incoming.update(patch or {})
+        merged = self._merge_network_policy(incoming)
+        if not merged.get("broker_primary_host"):
+            raise ValueError("Indiquez au moins l'adresse IP LAN Primaire (Ethernet) du broker MQTT.")
+        merged["updated_at"] = now_iso_local()
+        merged["updated_by"] = "admin"
+        with self._lock:
+            self.network_policy = merged
+            self._net_policy_seen_on_broker = True
+
+        self._publish_json("sem6000/policies/network", merged, retain=True)
+        ev = self.store.add_audit_event(
+            pillar="POLICY",
+            category="NETWORK_POLICY_UPDATED",
+            actor="admin",
+            summary_fr=(
+                f"Routage Broker LAN des Tours mis à jour : Primaire (Ethernet) = {merged['broker_primary_host']}:{merged['broker_port']} | "
+                f"Secours (Wi-Fi) = {merged['broker_secondary_host'] or '(aucun)'}."
+            ),
+            details=merged,
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("network_policy_updated")
+        return merged
+
     def update_observability_policy(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             base = copy.deepcopy(self.observability_policy)
@@ -2487,8 +2616,9 @@ class SEMNetworkController:
 
         return {
             "bundle_schema": "sem6000_diagnostics_bundle_v1",
-            "console_version": "0.2.7",
+            "console_version": "0.2.8",
             "generated_at": now_iso_local(),
+            "network_policy": snap.get("network_policy", {}),
             "observability_policy": snap.get("observability_policy", {}),
             "invariants": diag["invariants"],
             "host": diag["host"],
