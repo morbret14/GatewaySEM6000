@@ -30,11 +30,13 @@ Ce document constitue la **mémoire vivante et horodatée des idées, scénarios
 | **[BKL-006](#bkl-006--polissages-techniques-différés-sur-lexistant-couche-2)** | Polissages techniques différés identifiés sur `ManagedSEM6000 v0.2.0` | Qualité Code Embarqué | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
 | **[BKL-007](#bkl-007--supervision--pilotage-des-semcontroltower-dans-domoticz--failover-autonome-multi-tours)** | Supervision & Pilotage des `SEMControlTower` dans Domoticz + Réorganisation autonome Multi-Tours (Tour HS / Ajout à chaud) | Architecture Réseau & Haute Dispo | `IDÉE / RÉFLEXION` | 2026-12-07 |
 | **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
-| **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IDÉE / RÉFLEXION` | 2026-12-09 |
+| **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IMPLÉMENTÉE & INTÉGRÉE SSOT (v0.2.8)` | 2026-12-09 |
 | **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `IMPLÉMENTÉE (Jalons 1–3 en Prod RPi4, v0.2.5)` | 2026-12-15 |
 | **[BKL-011](#bkl-011--import-rétroactif-des-historiques-excel-historiques-dans-domoticz-sqlite)** | Import rétroactif des historiques mensuels Excel dans la base SQLite de Domoticz | Historique & Métrologie | `IDÉE EN MATURATION` | 2026-12-16 |
 | **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `ANALYSÉE (PRÊTE À CODER)` | 2026-12-23 |
 | **[BKL-013](#bkl-013--observabilité-système-sondes-déterministes-réconciliation-domoticz--bundle-diagnostic-json)** | Observabilité complète, Sondes déterministes (Tours + GATT + RPi 4), Réconciliateur Domoticz & Bundle Diagnostic JSON | Observabilité, Fiabilité & Qualité | `IMPLÉMENTÉE & INTÉGRÉE SSOT (v0.2.7)` | 2026-12-24 |
+| **[BKL-014](#bkl-014--coffre-fort-détat-mqtt-retained-sauvegardes-jumelles-domoticz-hourly--daily--monthly--restauration-catastrophe-1-clic)** | Coffre-Fort d'État `MQTT Retained`, Sauvegardes Jumelles Domoticz (`hourly / daily / monthly`) & Restauration Catastrophe 1-Clic | Résilience, Sauvegarde & Exploitation | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-31 |
+| **[BKL-015](#bkl-015--sentinelle-santé-froid-auto-apprenante-profil_froid-protection-relais--widget-dalerte-domoticz)** | Sentinelle Santé Froid Auto-Apprenante (`PROFIL_FROID` multi-congélateurs *Cuisine* & *Cave*, cycles *No-Frost*, protection Relais & Widget `Alert` Domoticz) | Services Domotiques & Sécurité Alimentaire | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-31 |
 
 ---
 
@@ -372,6 +374,79 @@ Substituer à la vérification visuelle ponctuelle un **système de sondes objec
 * **Historisation horaire légère (`health_snapshots` dans `sem_network.db`) :** 1 point consolidé par heure, rétention 90 jours (< 2 Mo sur disque, préservation maximale de la carte SD).
 * **Moteur d'Invariants (`OK` / `WARN` / `ALERT`) :** évaluation automatique de règles explicites (*Zéro crash inattendu*, *Zéro dérive/fragmentation Heap*, *Taux succès GATT*, *Santé thermique/alim RPi 4*, *Parité exacte des compteurs Domoticz*).
 * **Vue Console Web `🩺 Santé & Sondes` + Endpoint `/api/diagnostics/bundle` (`▶ Show raw JSON`) + Script local `tools\fetch_diag.ps1` :** permet en 1 clic ou 1 commande de rapatrier l'état complet et l'historique de santé du système pour analyse approfondie en session.
+
+---
+
+### BKL-014 — Coffre-Fort d'État `MQTT Retained`, Sauvegardes Jumelles Domoticz (`hourly / daily / monthly`) & Restauration Catastrophe 1-Clic
+
+* **Statut :** `PRÊTE À SPÉCIFIER / CODER` *(Validée le `2026-12-31`)*
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-31`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.5` | `SEMControlTower v0.3.3` | `SEMTowerMqttNode v0.2.8` | `Console Web v0.2.8`.
+  * Parc en production : **3 Tours ESP32-S3** connectées en Ethernet Primaire (`192.168.2.38:1883`) + **10 prises SEM6000** (`10/10` alignées à `0 Wh` d'écart avec `Domoticz v2026.3`).
+  * Infrastructure de sauvegarde existante sur le Raspberry Pi 4 (SSD USB PNY PRO ELITE 250 Go) :
+    * Sauvegardes rotatives natives de Domoticz activées dans `~/domoticz/backups/{hourly,daily,monthly}/` (`backup-hour-XX-morbret.db`, `backup-day-DD-morbret.db` avec purge des jours `29..31` sur mois courts, `backup-month-MM-morbret.db` généré le `01` de chaque mois à `00:00`).
+    * Tâche `cron` existante toutes les 30 minutes (à **`H:30`**) externalisant `~/domoticz/backups/` — prête à embarquer conjointement `~/sem6000-backups/`.
+
+#### 1. Problème Métier & Point Unique de Fragilité Identifié
+Toute la « mémoire administrative et métrologique centrale » du parc (`plug_registry` des 10 noms humains et profils, `decisions/assignments` et `assigned_pool` des 3 Tours, consignes matérielles `hardware_config` LED/$P_{\max}$/Tarif, politiques `global` / `network` / `observability`, empreinte `park_pin_tag` et les 10 `energy_mirrors`) réside aujourd'hui dans la persistance interne des messages `Retained` de **Mosquitto** (`/var/lib/mosquitto/mosquitto.db`).
+* En cas de perte ou corruption de `mosquitto.db`, d'écrasement de `mosquitto.conf` (`persistence false`), de migration matérielle vers un nouveau Raspberry Pi, ou de nécessité de restaurer une sauvegarde antérieure de `domoticz.db` (*Point-in-Time Recovery*), il est critique de pouvoir **retrouver un couple `(Domoticz, GatewaySEM6000)` 100 % synchrone et cohérent** sans devoir réaffecter le parc à la main ni subir de sauts d'index `total_increasing`.
+
+#### 2. Architecture Retenue : « Jumeaux Miroirs `hourly / daily / monthly` » en `ZONE_GRISE`
+
+1. **Convergence temporelle naturelle avec la `ZONE_GRISE` (`HH:58:30` $\rightarrow$ `HH:00:30`) :**
+   * À chaque heure pile (`HH:00:00`), instant précis où Domoticz génère ses sauvegardes `hourly`, `daily` (`00:00`) et `monthly` (`01` du mois à `00:00`), les 3 Tours sont déjà en `ZONE_GRISE` et gèlent toute publication d'index Wh : **les compteurs Tours et Domoticz sont strictement au repos (`0 Wh` en transit)**.
+
+2. **Arborescence miroir dans `~/sem6000-backups/` (< 1 Mo total sur SSD, collectée à `H:30` par le `cron` utilisateur) :**
+   * `~/sem6000-backups/hourly/backup-hour-XX-sem6000.json`
+   * `~/sem6000-backups/daily/backup-day-DD-sem6000.json` *(avec purge identique des jours hors calendrier sur les mois de 28, 29 ou 30 jours)*
+   * `~/sem6000-backups/monthly/backup-month-MM-sem6000.json`
+   * `~/sem6000-backups/latest.json` *(écriture atomique `.tmp` $\rightarrow$ `os.replace` à chaque modification de gouvernance/configuration en cours d'heure, plus export/import manuel depuis le navigateur).*
+
+3. **Déclenchement en « Ombre Portée » des fichiers Domoticz (avec repli horloge autonome) :**
+   * Grâce à `CAP_DAC_READ_SEARCH`, `sem6000-web` surveille le `mtime` des fichiers créés/rafraîchis par Domoticz dans `~/domoticz/backups/{hourly,daily,monthly}/` : dès que Domoticz écrit un slot (`hour-XX`, `day-DD`, `month-MM`) ou nettoie un jour de mois court, `sem6000-web` génère immédiatement le JSON jumeau correspondant et réplique le même nettoyage.
+   * Si `~/domoticz/backups/` est absent (installation distante), un ordonnanceur horaire/journalier/mensuel interne prend automatiquement le relais à `HH:00:05`.
+
+4. **Scellement d'appariement anti-erreur (`domoticz_twin`) & 2 Modes de Restauration Sûrs :**
+   * Chaque JSON scelle deux compartiments séparés (**1. Configuration & Gouvernance** vs **2. État Métrologique `energy_mirrors`**) ainsi que la carte d'identité exacte du backup Domoticz jumeau (`domoticz_twin`: chemin relatif, date ISO complète, taille octets, et photo des 10 index `DeviceStatus.sValue` de Domoticz à cet instant) + somme de contrôle SHA-256.
+   * **Protection anti-écrasement sur « Broker Vierge » au boot :** si `sem6000-web` démarre face à un Mosquitto vide (`0` prise dans `registry`/`decisions`) alors que `~/sem6000-backups/latest.json` contient un parc géré, le contrôleur **s'interdit de publier des `assigned_pool` vides** (qui désenrôleraient les Tours) et affiche une bannière d'alerte proposant la restauration en 1 clic.
+   * **Deux modes explicites à la restauration dans la Console Web :**
+     1. **Mode « Configuration & Affectations seules » (sûr à chaud sur toute archive ancienne) :** restaure noms, affectations aux Tours, profils, consignes matérielles LED/$P_{\max}$/Tarif et politiques, **sans jamais abaisser les index Wh actuels** (`max(live_wh, backup_wh)`).
+     2. **Mode « Restauration Catastrophe Coordonnée (Config + Index Wh) » :** vérifie la concordance de date et d'index avec le fichier `.db` Domoticz restauré (impossible de croiser par erreur le `day-15` de deux mois différents) et réhydrate intégralement Mosquitto + les Tours.
+
+---
+
+### BKL-015 — Sentinelle Santé Froid Auto-Apprenante (`PROFIL_FROID`), Protection Relais & Widget d'Alerte Domoticz
+
+* **Statut :** `PRÊTE À SPÉCIFIER / CODER` *(Validée le `2026-12-31`)*
+* **Contexte Technique à la Date d'Enregistrement (`2026-12-31`) :**
+  * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.5` | `SEMControlTower v0.3.3` | `SEMTowerMqttNode v0.2.8` | `Console Web v0.2.8`.
+  * Parc cible : **2 congélateurs domestiques aux signatures thermiques/électriques distinctes** :
+    1. **Congélateur cuisine** (`sem_plug_94a9a818dbfd`, `Idx=103`, déjà en production sur `SEMTower GARAGE`) : signature réelle mesurée avec cycles compresseur réguliers à **`~85–95 W`** (`~0,9–1,1 kWh/j`) + **pointes de dégivrage automatique *No-Frost* à `~250 W`** toutes les ~24–30 h suivies d'une pause d'égouttage à `0 W` et d'un rattrapage thermique plus long.
+    2. **Congélateur cave** (poste distant hors passage quotidien, qui sera équipé en recyclant/renommant une prise existante du parc telle que *Vélo* ou *Théoule*, soumise aux variations saisonnières été/hiver de la température ambiante de la cave).
+
+#### 1. Objectif Métier
+Assurer une surveillance autonome, sans faux positifs et zéro-réglage fastidieux de tous les postes affectés au profil **`FROID` (`PROFIL_FROID`)**, afin de prévenir toute perte alimentaire (porte mal refermée, disjonction, relais coupé par erreur, panne compresseur/thermostat ou dérive lente d'isolation/fluide).
+
+#### 2. Les 5 Piliers Retenus
+
+1. **Auto-Apprentissage Individuel par Congélateur (`48–72 h` glissants + réinitialisation au changement de poste) :**
+   * Caractérisation automatique à partir du flux `state/telemetry` de chaque prise `FROID` : puissance nominale compresseur $P_{\text{comp}}$, détection automatique de la présence ou non de cycles de dégivrage *No-Frost* ($P_{\text{defrost}} \gg P_{\text{comp}}$, ex. `~250 W`) pour immuniser la pause d'égouttage et la relance post-dégivrage contre les fausses alertes, médiane et percentiles des durées `T_on` / `T_off`, et rapport cyclique glissant (`Duty-Cycle %` sur `24 h` / `7 j`) s'adaptant progressivement aux saisons (cave été/hiver).
+   * *Recyclage propre d'une prise existante (ex. Théoule ou Vélo $\rightarrow$ Congélateur cave) :* le passage d'une prise au profil `FROID` (ou un bouton « Réinitialiser l'apprentissage Froid ») repart sur une base d'apprentissage vierge afin de ne jamais mélanger l'ancien profil du poste précédent (ex. bouilloire `2000 W`) avec le nouveau congélateur.
+
+2. **Détection Déterministe des 4 Modes de Défaillance :**
+   * 🚨 **Critique 1 — Coupure d'alimentation / Relais `OFF` / Silence radio BLE :** alerte rapide si une prise `FROID` devient muette au-delà de `15–20 min` ou si son relais physique passe à `OFF`.
+   * 🚨 **Critique 2 — Panne de production de froid (`0 W` prolongé) :** puissance restée sous le seuil compresseur (`< 10 W`) au-delà de $K \times T_{\text{off habituel}}$ (hors fenêtre post-dégivrage *No-Frost*) $\rightarrow$ thermostat HS, relais/klixon compresseur défaillant.
+   * ⚠️ **Avertissement / Alerte 3 — Marche continue anormale (Porte entrouverte / Fuite / Givrage) :** compresseur actif sans interruption au-delà de $K \times T_{\text{on habituel}}$, avec bouton/temporisation **« Mode Courses / Super-Frost »** (ex. suspension d'alerte `4–6 h` auto-expirante lors d'un chargement important).
+   * 📈 **Maintenance Préventive 4 — Dérive lente sur 7 / 30 jours :** dérive anormale du *Duty-Cycle* ou de la consommation journalière (joint fatigué, condenseur encrassé) ou disparition des cycles *No-Frost* attendus.
+
+3. **Verrouillage « Relais Protégé Froid » (Anti-extinction accidentelle) :**
+   * Sur toute prise `FROID`, protection dans la Console Web contre tout clic `OFF` involontaire (confirmation dédiée), et surveillance active côté contrôleur : si un ordre `OFF` accidentel survient depuis Domoticz/mobile, levée d'alerte immédiate (et option de ré-enclenchement automatique de sauvegarde `Auto-Restore ON` configurable par l'admin).
+
+4. **Intégration Native Domoticz (`MQTT Auto-Discovery` — Capteur `Alert` par congélateur) :**
+   * Exposition automatique dans Domoticz d'un dispositif d'alerte dédié par congélateur (`Niveau 1 Vert : Nominal` / `2 Jaune : Surveillance ou Super-Frost` / `3 Orange : Marche continue - vérifier porte` / `4 Rouge : Panne Froid ou Coupure`) affichant en clair la synthèse temps réel (ex. `"Nominal · Duty 41% (ON 21m / OFF 30m)"`), directement exploitable par le système de notifications natif de Domoticz (Email, Telegram, Push).
+
+5. **Vue synthétique dans la Console Web :**
+   * Encart Santé Froid sur la fiche de chaque prise `FROID` et intégration aux invariants de l'onglet `🩺 Santé & Sondes`.
 
 
 
