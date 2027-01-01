@@ -19,7 +19,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from controller import SEMNetworkController
+from controller import CONSOLE_VERSION, SEMNetworkController
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
@@ -99,7 +99,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="GatewaySEM6000 — Console de Supervision & Gouvernance",
-    version="0.2.8",
+    version=CONSOLE_VERSION,
     lifespan=lifespan,
 )
 
@@ -359,6 +359,74 @@ async def api_diagnostics_clear_crashes(body: Optional[Dict[str, Any]] = None) -
 @app.get("/api/diagnostics/bundle")
 async def api_diagnostics_bundle() -> JSONResponse:
     return JSONResponse(controller.build_diagnostics_bundle())
+
+
+@app.get("/api/backups")
+async def api_list_backups() -> JSONResponse:
+    return JSONResponse(controller.list_vault_archives())
+
+
+@app.post("/api/backups/snapshot")
+async def api_create_backup_snapshot(body: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    try:
+        note = str((body or {}).get("note_fr", "") or "").strip()
+        res = controller.create_manual_vault_backup(note_fr=note)
+        return JSONResponse({"ok": True, **res})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/backups/download")
+async def api_download_backup(archive_id: str = Query(default="latest.json")) -> Response:
+    try:
+        bundle = controller.get_vault_archive_bundle(archive_id=archive_id)
+        safe_name = Path(archive_id).name
+        if safe_name == "latest.json":
+            ts = str(bundle.get("created_at") or "").replace(":", "-").replace("+", "_")[:19]
+            safe_name = f"sem6000_fleet_backup_{ts or 'latest'}.json"
+        raw_txt = json.dumps(bundle, ensure_ascii=False, indent=2) + "\n"
+        return Response(
+            content=raw_txt,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/backups/preview")
+async def api_preview_backup_restore(body: Dict[str, Any]) -> JSONResponse:
+    try:
+        arc_id = str(body.get("archive_id", "") or "").strip()
+        up_bundle = body.get("bundle") if isinstance(body.get("bundle"), dict) else None
+        preview = controller.preview_vault_restore(archive_id=arc_id, uploaded_bundle=up_bundle)
+        return JSONResponse({"ok": True, "preview": preview})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/backups/restore")
+async def api_execute_backup_restore(body: Dict[str, Any]) -> JSONResponse:
+    try:
+        mode = str(body.get("mode", "CONFIG_ONLY") or "CONFIG_ONLY").strip()
+        arc_id = str(body.get("archive_id", "") or "").strip()
+        up_bundle = body.get("bundle") if isinstance(body.get("bundle"), dict) else None
+        force_ack = bool(body.get("force_ack", False))
+        res = controller.execute_vault_restore(
+            mode=mode,
+            archive_id=arc_id,
+            uploaded_bundle=up_bundle,
+            force_ack=force_ack,
+        )
+        return JSONResponse({"ok": True, **res})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/backups/dismiss-virgin-alert")
+async def api_dismiss_virgin_alert() -> JSONResponse:
+    res = controller.dismiss_broker_virgin_alert()
+    return JSONResponse({"ok": True, **res})
 
 
 @app.post("/api/security/park-pin")

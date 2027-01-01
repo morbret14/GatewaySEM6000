@@ -379,7 +379,7 @@ Substituer à la vérification visuelle ponctuelle un **système de sondes objec
 
 ### BKL-014 — Coffre-Fort d'État `MQTT Retained`, Sauvegardes Jumelles Domoticz (`hourly / daily / monthly`) & Restauration Catastrophe 1-Clic
 
-* **Statut :** `PRÊTE À SPÉCIFIER / CODER` *(Validée le `2026-12-31`)*
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE` *(Livré et validé en production sur le Raspberry Pi 4 le `2027-01-01` dans **`Console Web v0.2.9`** — `webapp/vault.py`, `webapp/controller.py`, `webapp/diagnostics.py`, `webapp/app.py` & UI Web : coffre-fort atomique `~/sem6000-backups/{latest.json, hourly/, daily/, monthly/}`, ombre portée Domoticz à fenêtre stricte `<= 60 s` en `ZONE_GRISE` validée à `18:00`, scellement `SHA-256`, bouclier « Broker Mosquitto Vierge » et restauration à 2 modes avec protection anti-rebond `total_increasing`)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-31`) :**
   * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.5` | `SEMControlTower v0.3.3` | `SEMTowerMqttNode v0.2.8` | `Console Web v0.2.8`.
   * Parc en production : **3 Tours ESP32-S3** connectées en Ethernet Primaire (`192.168.2.38:1883`) + **10 prises SEM6000** (`10/10` alignées à `0 Wh` d'écart avec `Domoticz v2026.3`).

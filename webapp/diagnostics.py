@@ -483,6 +483,8 @@ def evaluate_system_invariants(
     host_health: Dict[str, Any],
     domoticz_recon: Dict[str, Any],
     gatt_warn_fail_pct: float = 15.0,
+    broker_virgin_alert: bool = False,
+    broker_virgin_note_fr: str = "",
 ) -> Dict[str, Any]:
     """
     Évalue les 6 invariants déterministes de Niveau 1 sur toute la chaîne :
@@ -490,14 +492,26 @@ def evaluate_system_invariants(
     """
     checks: List[Dict[str, Any]] = []
 
-    # 1. Bus nerveux MQTT
-    if mqtt_connected:
+    # 1. Bus nerveux MQTT (+ Bouclier Broker Vierge BKL-014)
+    if not mqtt_connected:
         checks.append(
             {
                 "id": "INV_MQTT_BUS",
                 "title": "Bus nerveux MQTT (Mosquitto)",
-                "status": "OK",
-                "summary_fr": "Contrôleur connecté en temps réel au broker Mosquitto.",
+                "status": "ALERT",
+                "summary_fr": "Liaison avec le broker MQTT interrompue !",
+            }
+        )
+    elif broker_virgin_alert:
+        checks.append(
+            {
+                "id": "INV_MQTT_BUS",
+                "title": "Bus nerveux MQTT (Mosquitto)",
+                "status": "ALERT",
+                "summary_fr": (
+                    broker_virgin_note_fr
+                    or "Broker Mosquitto vierge détecté (0 prise Retained alors que le coffre-fort contient un parc) — pools gelés, restauration requise."
+                ),
             }
         )
     else:
@@ -505,8 +519,8 @@ def evaluate_system_invariants(
             {
                 "id": "INV_MQTT_BUS",
                 "title": "Bus nerveux MQTT (Mosquitto)",
-                "status": "ALERT",
-                "summary_fr": "Liaison avec le broker MQTT interrompue !",
+                "status": "OK",
+                "summary_fr": "Contrôleur connecté en temps réel au broker Mosquitto.",
             }
         )
 

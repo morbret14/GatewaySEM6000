@@ -4,14 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GatewaySEM6000 — Console de Supervision &amp; Gouvernance</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.8" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.9" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-icon">🗼</span>
       <div>
-        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.8</span></h1>
+        <h1>GatewaySEM6000 <span class="version-pill">Console v0.2.9</span></h1>
         <p class="subtitle">Supervision Radio Multi-Tours, Affectation &amp; Gouvernance Explicable sur Bus MQTT</p>
       </div>
     </div>
@@ -51,6 +51,17 @@
     <button class="tab-btn" data-tab="tab-policies">⚖️ Politiques &amp; Journal d'Audit</button>
     <button class="tab-btn" data-tab="tab-health">🩺 Santé &amp; Sondes <span id="healthTabBadge" class="badge-count hidden">!</span></button>
   </nav>
+
+  <div id="brokerVirginBanner" class="virgin-alert-banner hidden">
+    <div class="virgin-alert-body">
+      <strong>🚨 Bouclier « Broker Mosquitto Vierge » actif (BKL-014)</strong>
+      <p id="brokerVirginText" class="muted" style="margin:4px 0 0;color:#fecaca;"></p>
+    </div>
+    <div class="virgin-alert-actions">
+      <button type="button" id="btnVirginGoRestore" class="btn btn-primary">🗄️ Ouvrir le Coffre-Fort &amp; Restaurer</button>
+      <button type="button" id="btnVirginDismiss" class="btn btn-secondary btn-sm">Acquitter (départ à neuf)</button>
+    </div>
+  </div>
 
   <main class="container">
     <!-- ONGLET 1 : MATRICE RADIO CROISÉE & DÉCOUVERTE DES PRISES -->
@@ -345,6 +356,40 @@
         </form>
       </div>
 
+      <!-- 2-bis. Coffre-Fort MQTT Retained & Sauvegardes Jumelles Domoticz (BKL-014) -->
+      <div id="vaultCard" class="card" style="margin-bottom:16px;">
+        <div class="obs-form-hdr">
+          <div>
+            <h3>🗄️ Coffre-Fort <code>MQTT Retained</code> &amp; Sauvegardes Jumelles Domoticz (<code>hourly / daily / monthly</code>)</h3>
+            <p class="muted">
+              Scellement automatique en ombre portée de <code>~/domoticz/backups/</code> pendant la <code>ZONE_GRISE</code> (<code>HH:00</code>) + sauvegarde atomique <code>latest.json</code> à chaque décision. Zéro secret en clair (vérification d'intégrité <code>SHA-256</code> &amp; protection anti-rebond <code>total_increasing</code>).
+            </p>
+          </div>
+          <span id="vaultShadowPill" class="state-pill MANAGED">Ombre portée : —</span>
+        </div>
+
+        <div id="vaultStatusTiles" class="sixback-tiles" style="margin-bottom:14px;"></div>
+
+        <div class="vault-toolbar">
+          <div class="vault-select-group">
+            <label>Archive à inspecter, télécharger ou restaurer
+              <select id="vaultArchiveSelect">
+                <option value="latest.json">Chargement des archives…</option>
+              </select>
+            </label>
+          </div>
+          <div class="vault-btn-group">
+            <button type="button" id="btnVaultSnapshotNow" class="btn btn-secondary" title="Force immédiatement l'écriture atomique de latest.json avec photo Domoticz">📸 Sauvegarder maintenant</button>
+            <button type="button" id="btnVaultDownload" class="btn btn-secondary" title="Télécharge l'archive JSON sélectionnée sur votre poste">📥 Télécharger .json</button>
+            <button type="button" id="btnVaultImportFile" class="btn btn-secondary" title="Charge un fichier de sauvegarde .json depuis votre ordinateur pour inspection/restauration">📂 Importer .json…</button>
+            <input type="file" id="vaultFileInput" accept=".json,application/json" class="hidden" />
+            <button type="button" id="btnVaultPreview" class="btn btn-primary">🔍 Inspecter &amp; Restaurer</button>
+          </div>
+        </div>
+
+        <div id="vaultPreviewBox" class="vault-preview-box hidden"></div>
+      </div>
+
       <!-- 3. Cartes Système (Hôte Raspberry Pi 4 + Tours ESP32-S3 — esprit SixBack) -->
       <div id="diagSystemCards" class="diag-system-stack"></div>
 
@@ -516,6 +561,6 @@
   </div>
 
   <div id="toastContainer" class="toast-container"></div>
-  <script src="/static/app.js?v=0.2.8"></script>
+  <script src="/static/app.js?v=0.2.9"></script>
 </body>
 </html>

@@ -1437,6 +1437,281 @@ async function fetchAndShowRawDiagJson() {
   }
 }
 
+/* ---------------- COFFRE-FORT & SAUVEGARDES JUMELLES DOMOTICZ (BKL-014) ---------------- */
+let vaultCatalogLoaded = false;
+let vaultArchivesCache = [];
+let vaultImportedBundle = null;
+let vaultImportedFilename = "";
+let vaultCurrentPreview = null;
+
+function renderVaultStatusFromSnapshot() {
+  const v = appState.vault || {};
+  const banner = document.getElementById("brokerVirginBanner");
+  const bannerTxt = document.getElementById("brokerVirginText");
+  if (banner) {
+    const isVirgin = Boolean(v.broker_virgin_alert);
+    banner.classList.toggle("hidden", !isVirgin);
+    if (isVirgin && bannerTxt) {
+      bannerTxt.textContent =
+        v.broker_virgin_note_fr ||
+        "Broker Mosquitto vierge détecté alors que latest.json contient un parc connu. Les pools des Tours sont gelés en attente de votre restauration.";
+    }
+  }
+
+  const pill = document.getElementById("vaultShadowPill");
+  if (pill) {
+    if (v.broker_virgin_alert) {
+      pill.className = "state-pill IGNORED";
+      pill.style.background = "rgba(239,68,68,0.22)";
+      pill.style.color = "#fca5a5";
+      pill.textContent = "🚨 Broker Vierge (Gelé)";
+    } else if (v.domoticz_shadow_enabled) {
+      pill.className = "state-pill MANAGED";
+      pill.style.background = "";
+      pill.style.color = "";
+      pill.textContent = "🟢 Ombre portée Domoticz active";
+    } else {
+      pill.className = "state-pill DISCOVERED";
+      pill.style.background = "";
+      pill.style.color = "";
+      pill.textContent = "🕒 Horloge autonome (HH:00)";
+    }
+  }
+
+  const tilesEl = document.getElementById("vaultStatusTiles");
+  if (!tilesEl) return;
+  const latest = v.latest;
+  const counts = v.counts || {};
+  const twin = v.last_twin_sealed;
+  const totArchives = (counts.hourly || 0) + (counts.daily || 0) + (counts.monthly || 0) + (latest ? 1 : 0);
+
+  tilesEl.innerHTML = `
+    <div class="sb-tile">
+      <span class="sb-tile-label">COFFRE-FORT SUR DISQUE</span>
+      <span class="sb-tile-val good">${totArchives} archive(s) · ${v.total_size_kb ?? 0} KB</span>
+      <span class="sb-tile-sub" title="${esc(v.backup_dir || "")}">${esc(v.backup_dir || "—")}</span>
+    </div>
+    <div class="sb-tile">
+      <span class="sb-tile-label">SNAPSHOT TEMPS RÉEL (LATEST)</span>
+      <span class="sb-tile-val ${latest ? "good" : "warn"}">${latest ? `${latest.managed_plugs_count}/${latest.registry_plugs_count} prises` : "Non initialisé"}</span>
+      <span class="sb-tile-sub">${latest ? `${esc((latest.created_at || "").replace("T", " ").slice(0, 19))} · ${(Number(latest.total_park_wh || 0) / 1000).toFixed(3)} kWh` : "Création auto dès hydratation"}</span>
+    </div>
+    <div class="sb-tile">
+      <span class="sb-tile-label">ROTATION JUMEAUX (H / J / M)</span>
+      <span class="sb-tile-val">${counts.hourly ?? 0} h · ${counts.daily ?? 0} j · ${counts.monthly ?? 0} m</span>
+      <span class="sb-tile-sub">${v.domoticz_shadow_enabled ? "Miroir de ~/domoticz/backups" : "Rotation horaire interne"}</span>
+    </div>
+    <div class="sb-tile">
+      <span class="sb-tile-label">DERNIER JUMEAU SCELLÉ</span>
+      <span class="sb-tile-val">${twin ? esc(twin.archive_id.split("/").pop().replace("-sem6000.json", "")) : "Attente HH:00"}</span>
+      <span class="sb-tile-sub">${twin ? esc((twin.domoticz_db_file || twin.created_at || "").slice(0, 34)) : "Prochain scellement en ZONE_GRISE"}</span>
+    </div>
+  `;
+}
+
+async function refreshVaultArchivesCatalog(keepSelection = true) {
+  const sel = document.getElementById("vaultArchiveSelect");
+  if (!sel) return;
+  const prevVal = keepSelection ? sel.value : "";
+  try {
+    const resp = await fetch("/api/backups");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    vaultArchivesCache = data.archives || [];
+    vaultCatalogLoaded = true;
+
+    const opts = [];
+    if (vaultImportedBundle) {
+      opts.push(
+        `<option value="__IMPORTED__">📂 Fichier importé : ${esc(vaultImportedFilename)} (${esc(vaultImportedBundle.created_at || "?")})</option>`
+      );
+    }
+    for (const a of vaultArchivesCache) {
+      const twinTxt = a.domoticz_twin?.db_rel_path ? ` ⇄ ${a.domoticz_twin.db_rel_path}` : "";
+      const kwhTxt = `${(Number(a.total_park_wh || 0) / 1000).toFixed(3)} kWh`;
+      const tsTxt = (a.created_at || "").replace("T", " ").slice(0, 19);
+      const badge = a.archive_id === "latest.json" ? "⭐ " : "";
+      opts.push(
+        `<option value="${esc(a.archive_id)}">${badge}${esc(a.archive_id)} — ${esc(tsTxt)} · ${a.managed_plugs_count} gérées · ${kwhTxt}${esc(twinTxt)}</option>`
+      );
+    }
+    if (!opts.length) {
+      opts.push(`<option value="">Aucune archive locale disponible</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (vaultImportedBundle && prevVal === "__IMPORTED__") {
+      sel.value = "__IMPORTED__";
+    } else if (prevVal && [...sel.options].some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function inspectSelectedVaultArchive() {
+  const sel = document.getElementById("vaultArchiveSelect");
+  const box = document.getElementById("vaultPreviewBox");
+  if (!sel || !box) return;
+  const val = sel.value;
+  if (!val) {
+    showToast("Aucune archive sélectionnée.", true);
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = `<p class="muted">🔍 Vérification SHA-256 et comparaison avec <code>domoticz.db</code> en cours…</p>`;
+  try {
+    const body = val === "__IMPORTED__" ? { bundle: vaultImportedBundle } : { archive_id: val };
+    const res = await apiPost("/api/backups/preview", body);
+    vaultCurrentPreview = { selection: val, preview: res.preview };
+    renderVaultPreviewBox(res.preview, val);
+  } catch (err) {
+    box.innerHTML = `<div class="vault-block-box">❌ ${esc(err.message)}</div>`;
+    showToast(err.message, true);
+  }
+}
+
+function renderVaultPreviewBox(p, selectionVal) {
+  const box = document.getElementById("vaultPreviewBox");
+  if (!box) return;
+  const m2 = p.mode2_full_disaster || {};
+  const twin = p.domoticz_twin || {};
+  const warningsHtml = (p.warnings_fr || [])
+    .map((w) => `<div class="vault-warn-box">⚠️ ${esc(w)}</div>`)
+    .join("");
+  const blockHtml = m2.blocked
+    ? `<div class="vault-block-box">🛡️ <strong>Mode 2 verrouillé :</strong> ${esc(m2.block_reason_fr)}</div>`
+    : "";
+
+  const diffs = (p.plug_comparisons || []).filter(
+    (r) =>
+      r.backup_admin_state === "MANAGED" &&
+      ((r.delta_backup_minus_domoticz_wh !== null && r.delta_backup_minus_domoticz_wh !== 0) ||
+        (r.delta_backup_minus_live_wh !== null && r.delta_backup_minus_live_wh !== 0))
+  );
+  const diffTableHtml = diffs.length
+    ? `<details class="wifi-drawer" style="margin-top:10px;">
+        <summary>📊 Voir les ${diffs.length} écart(s) d'index Wh entre cette archive et l'état actuel</summary>
+        <div class="table-wrapper" style="margin-top:8px;">
+          <table class="matrix-table">
+            <thead>
+              <tr><th>Prise</th><th>Archive</th><th>Tour Live</th><th>Domoticz DB active</th><th>Écart Archive − Domoticz</th></tr>
+            </thead>
+            <tbody>
+              ${diffs
+                .map(
+                  (r) => `<tr>
+                    <td><strong>${esc(r.friendly_name)}</strong></td>
+                    <td class="mono">${r.backup_wh != null ? `${(r.backup_wh / 1000).toFixed(3)} kWh` : "—"}</td>
+                    <td class="mono">${r.live_wh != null ? `${(r.live_wh / 1000).toFixed(3)} kWh` : "—"}</td>
+                    <td class="mono">${r.domoticz_wh != null ? `${(r.domoticz_wh / 1000).toFixed(3)} kWh` : "—"}</td>
+                    <td class="mono" style="color:${(r.delta_backup_minus_domoticz_wh || 0) < 0 ? "#f87171" : "#4ade80"};">
+                      ${r.delta_backup_minus_domoticz_wh != null ? `${r.delta_backup_minus_domoticz_wh > 0 ? "+" : ""}${r.delta_backup_minus_domoticz_wh} Wh` : "—"}
+                    </td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </details>`
+    : `<div class="muted" style="font-size:0.82rem;margin-top:8px;">✅ Tous les compteurs Wh de cette archive concordent avec la base <code>domoticz.db</code> actuelle.</div>`;
+
+  box.innerHTML = `
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+      <div>
+        <strong>🔎 Aperçu avant restauration : <code>${esc(selectionVal === "__IMPORTED__" ? vaultImportedFilename : selectionVal)}</code></strong>
+        <div class="muted" style="font-size:0.8rem;margin-top:2px;">
+          Créée le <code>${esc(p.created_at)}</code> · ${p.counts?.managed_plugs ?? 0} prise(s) gérée(s) sur ${p.counts?.towers ?? 0} Tour(s)
+          ${twin.db_rel_path ? ` · Jumeau Domoticz : <code>${esc(twin.db_rel_path)}</code> (${esc(twin.db_mtime_iso || "")})` : ""}
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <span class="state-pill MANAGED">✅ SHA-256 intègre (${esc((p.payload_sha256 || "").slice(0, 10))}…)</span>
+        <span class="state-pill ${p.pin_matches ? "MANAGED" : "DISCOVERED"}">${p.pin_matches ? `🔒 ${esc(p.backup_pin_tag)}` : `⚠️ PIN archive ${esc(p.backup_pin_tag)} ≠ actif ${esc(p.current_pin_tag)}`}</span>
+      </div>
+    </div>
+
+    ${warningsHtml}
+    ${blockHtml}
+    ${diffTableHtml}
+
+    <div class="vault-mode-grid">
+      <label class="vault-mode-card">
+        <input type="radio" name="vaultRestoreMode" value="CONFIG_ONLY" checked />
+        <div>
+          <strong>🟢 Mode 1 — Configuration &amp; Affectations seules (Recommandé à chaud)</strong>
+          <div class="muted" style="font-size:0.79rem;margin-top:3px;">${esc(p.mode1_config_only?.summary_fr || "")}</div>
+        </div>
+      </label>
+
+      <label class="vault-mode-card ${m2.blocked ? "blocked" : ""}">
+        <input type="radio" name="vaultRestoreMode" value="FULL_DISASTER" ${m2.blocked ? "disabled" : ""} />
+        <div>
+          <strong>🟠 Mode 2 — Restauration Catastrophe Coordonnée (Config + Index Wh)</strong>
+          <div class="muted" style="font-size:0.79rem;margin-top:3px;">${esc(m2.summary_fr || "")}</div>
+        </div>
+      </label>
+    </div>
+
+    ${
+      m2.requires_force_ack && !m2.blocked
+        ? `<label class="checkbox-inline" style="margin-bottom:10px;color:#fde68a;">
+            <input type="checkbox" id="vaultForceAckChk" />
+            <span>Je confirme que Domoticz est arrêté et que je restaure conjointement le fichier <code>.db</code> Domoticz jumeau.</span>
+          </label>`
+        : ""
+    }
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button type="button" id="btnVaultCancelPreview" class="btn btn-secondary btn-sm">Fermer l'aperçu</button>
+      <button type="button" id="btnVaultExecuteRestore" class="btn btn-primary">🚀 Appliquer cette Restauration sur Mosquitto &amp; les Tours</button>
+    </div>
+  `;
+
+  document.getElementById("btnVaultCancelPreview")?.addEventListener("click", () => {
+    box.classList.add("hidden");
+  });
+  document.getElementById("btnVaultExecuteRestore")?.addEventListener("click", executeSelectedVaultRestore);
+}
+
+async function executeSelectedVaultRestore() {
+  if (!vaultCurrentPreview) return;
+  const modeEl = document.querySelector('input[name="vaultRestoreMode"]:checked');
+  const mode = modeEl ? modeEl.value : "CONFIG_ONLY";
+  const forceAck = Boolean(document.getElementById("vaultForceAckChk")?.checked);
+  const selVal = vaultCurrentPreview.selection;
+  const label = selVal === "__IMPORTED__" ? vaultImportedFilename : selVal;
+  const modeHuman =
+    mode === "CONFIG_ONLY"
+      ? "Mode 1 (Configuration & Affectations seules — index Wh intacts)"
+      : "Mode 2 (Catastrophe Coordonnée — Configuration + écrasement des compteurs Wh sur Mosquitto et les Tours)";
+
+  const ok = confirm(
+    `Confirmer la restauration de l'archive « ${label} » ?\n\n` +
+      `• Mode choisi : ${modeHuman}\n` +
+      `• Les messages MQTT Retained de Mosquitto et les pools des Tours vont être immédiatement réhydratés.`
+  );
+  if (!ok) return;
+
+  try {
+    const body =
+      selVal === "__IMPORTED__"
+        ? { mode, bundle: vaultImportedBundle, force_ack: forceAck }
+        : { mode, archive_id: selVal, force_ack: forceAck };
+    const res = await apiPost("/api/backups/restore", body);
+    document.getElementById("vaultPreviewBox")?.classList.add("hidden");
+    await refreshVaultArchivesCatalog(true);
+    showToast(
+      `Restauration réussie (${res.restored_plugs} prise(s), ${res.restored_decisions} décision(s)` +
+        (res.restored_indexes_count ? `, ${res.restored_indexes_count} index Wh recalés` : "") +
+        `).`
+    );
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 /* ---------------- GESTION GLOBALE & ÉVÉNEMENTS ---------------- */
 function applySnapshot(snap) {
   appState = snap;
@@ -1448,6 +1723,10 @@ function applySnapshot(snap) {
   renderNetworkBrokerStatusAndForm();
   populatePolicyFormIfClean();
   renderHealthAndDiagnostics();
+  renderVaultStatusFromSnapshot();
+  if (!vaultCatalogLoaded && document.getElementById("tab-health")?.classList.contains("active")) {
+    refreshVaultArchivesCatalog(true);
+  }
   if (currentEditingPlugUid) {
     const curP = appState.plugs.find((x) => x.plug_uid === currentEditingPlugUid);
     if (curP) renderModalLiveHardwareBox(curP);
@@ -1487,6 +1766,8 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById(btn.dataset.tab).classList.add("active");
       if (btn.dataset.tab === "tab-policies") {
         loadAuditEvents();
+      } else if (btn.dataset.tab === "tab-health") {
+        refreshVaultArchivesCatalog(true);
       }
     });
   });
@@ -1987,6 +2268,84 @@ document.addEventListener("DOMContentLoaded", () => {
       showToast("JSON brut copié dans le presse-papiers.");
     } catch (err) {
       showToast("Impossible de copier automatiquement.", true);
+    }
+  });
+
+  // Coffre-Fort & Sauvegardes Jumelles Domoticz (BKL-014)
+  document.getElementById("btnVirginGoRestore")?.addEventListener("click", async () => {
+    document.querySelector('.tab-btn[data-tab="tab-health"]')?.click();
+    await refreshVaultArchivesCatalog(false);
+    document.getElementById("vaultCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    inspectSelectedVaultArchive();
+  });
+
+  document.getElementById("btnVirginDismiss")?.addEventListener("click", async () => {
+    const ok = confirm(
+      "Acquitter volontairement l'alerte Broker Vierge ?\n\n" +
+        "Attention : n'utilisez ce bouton que si vous repartez intentionnellement sur une installation vierge."
+    );
+    if (!ok) return;
+    try {
+      await apiPost("/api/backups/dismiss-virgin-alert", {});
+      showToast("Alerte Broker Vierge acquittée.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnVaultSnapshotNow")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/api/backups/snapshot", {});
+      await refreshVaultArchivesCatalog(false);
+      showToast(`Coffre-fort mis à jour dans latest.json (SHA-256 ${res.payload_sha256.slice(0, 8)}…).`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btnVaultDownload")?.addEventListener("click", () => {
+    const selVal = document.getElementById("vaultArchiveSelect")?.value || "latest.json";
+    if (selVal === "__IMPORTED__" && vaultImportedBundle) {
+      const blob = new Blob([JSON.stringify(vaultImportedBundle, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = vaultImportedFilename || "sem6000_backup_imported.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    window.location.href = `/api/backups/download?archive_id=${encodeURIComponent(selVal || "latest.json")}`;
+  });
+
+  const vaultFileIn = document.getElementById("vaultFileInput");
+  document.getElementById("btnVaultImportFile")?.addEventListener("click", () => {
+    vaultFileIn?.click();
+  });
+  vaultFileIn?.addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      vaultImportedBundle = JSON.parse(txt);
+      vaultImportedFilename = file.name;
+      await refreshVaultArchivesCatalog(false);
+      const sel = document.getElementById("vaultArchiveSelect");
+      if (sel) sel.value = "__IMPORTED__";
+      await inspectSelectedVaultArchive();
+      showToast(`Archive '${file.name}' chargée et vérifiée.`);
+    } catch (err) {
+      showToast(`Fichier JSON invalide : ${err.message}`, true);
+    } finally {
+      vaultFileIn.value = "";
+    }
+  });
+
+  document.getElementById("btnVaultPreview")?.addEventListener("click", inspectSelectedVaultArchive);
+  document.getElementById("vaultArchiveSelect")?.addEventListener("change", () => {
+    const box = document.getElementById("vaultPreviewBox");
+    if (box && !box.classList.contains("hidden")) {
+      inspectSelectedVaultArchive();
     }
   });
 

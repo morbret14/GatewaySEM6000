@@ -12,3 +12,4 @@ webapp/ota_staging/
 webapp/*.db
 webapp/*.db-*
 diagnostics/
+backups/

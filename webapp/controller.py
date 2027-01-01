@@ -32,6 +32,14 @@ from diagnostics import (
 )
 from scoring import SLEEP_MODES, compute_affinity_score
 from storage import LocalHistoryStore, now_iso_local
+from vault import (
+    FleetBackupVault,
+    build_restore_preview,
+    resolve_backup_root_dir,
+    verify_and_normalize_backup,
+)
+
+CONSOLE_VERSION = "0.2.9"
 
 
 DEFAULT_OBSERVABILITY_POLICY: Dict[str, Any] = {
@@ -237,6 +245,22 @@ class SEMNetworkController:
         self._last_alert_ids_logged: Set[str] = set()
         self._last_diagnostics_state: Dict[str, Any] = {}
 
+        # Coffre-Fort d'État MQTT Retained & Sauvegardes Jumelles Domoticz (BKL-014)
+        backup_root = resolve_backup_root_dir(
+            domoticz_db_path=self._domoticz_db_path,
+            project_root=db_path.resolve().parent.parent,
+        )
+        self.vault = FleetBackupVault(
+            backup_root=backup_root,
+            domoticz_db_path=self._domoticz_db_path,
+        )
+        self._mqtt_connected_since_ts: float = 0.0
+        self._broker_virgin_checked: bool = False
+        self._broker_virgin_alert: bool = False
+        self._broker_virgin_note_fr: str = ""
+        self._initial_latest_written: bool = False
+        self._first_hourly_twin_logged: bool = False
+
         # Diffusion SSE temps réel vers les onglets navigateurs ouverts
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sse_subscribers: Set[asyncio.Queue] = set()
@@ -291,39 +315,50 @@ class SEMNetworkController:
             pass
 
     def _periodic_worker(self) -> None:
-        """Évalue périodiquement les recommandations, rafraîchit radio_matrix et exécute les sondes BKL-013."""
+        """Évalue périodiquement les recommandations, rafraîchit radio_matrix, gère BKL-014 et exécute les sondes BKL-013."""
         time.sleep(2.5)
         while not self._bg_stop.is_set():
             try:
                 now = time.time()
                 if self.mqtt_connected:
-                    if not self._policy_seen_on_broker:
-                        with self._lock:
-                            self._policy_seen_on_broker = True
-                            if not self.policy.get("updated_at"):
-                                self.policy["updated_at"] = now_iso_local()
-                            pol_copy = copy.deepcopy(self.policy)
-                        self._publish_json("sem6000/policies/global", pol_copy, retain=True)
+                    # 0. Bouclier Broker Vierge & Ombre Portée Domoticz (BKL-014) après hydratation Retained (>= 5 s)
+                    self._check_empty_broker_guard_and_sync_vault(now)
 
-                    if not self._obs_policy_seen_on_broker:
-                        with self._lock:
-                            self._obs_policy_seen_on_broker = True
-                            if not self.observability_policy.get("updated_at"):
-                                self.observability_policy["updated_at"] = now_iso_local()
-                            obs_copy = copy.deepcopy(self.observability_policy)
-                        self._publish_json("sem6000/policies/observability", obs_copy, retain=True)
+                    with self._lock:
+                        hydrated_ready = (
+                            self._mqtt_connected_since_ts > 0.0
+                            and (now - self._mqtt_connected_since_ts) >= 5.0
+                            and not self._broker_virgin_alert
+                        )
 
-                    if not self._net_policy_seen_on_broker:
-                        with self._lock:
-                            self._net_policy_seen_on_broker = True
-                            if not self.network_policy.get("updated_at"):
-                                self.network_policy["updated_at"] = now_iso_local()
-                            net_copy = copy.deepcopy(self.network_policy)
-                        if net_copy.get("broker_primary_host") or net_copy.get("broker_secondary_host"):
-                            self._publish_json("sem6000/policies/network", net_copy, retain=True)
+                    if hydrated_ready:
+                        if not self._policy_seen_on_broker:
+                            with self._lock:
+                                self._policy_seen_on_broker = True
+                                if not self.policy.get("updated_at"):
+                                    self.policy["updated_at"] = now_iso_local()
+                                pol_copy = copy.deepcopy(self.policy)
+                            self._publish_json("sem6000/policies/global", pol_copy, retain=True)
 
-                    self._check_observability_ttl_expiration(now)
-                    self._evaluate_recommendations_and_publish_matrix()
+                        if not self._obs_policy_seen_on_broker:
+                            with self._lock:
+                                self._obs_policy_seen_on_broker = True
+                                if not self.observability_policy.get("updated_at"):
+                                    self.observability_policy["updated_at"] = now_iso_local()
+                                obs_copy = copy.deepcopy(self.observability_policy)
+                            self._publish_json("sem6000/policies/observability", obs_copy, retain=True)
+
+                        if not self._net_policy_seen_on_broker:
+                            with self._lock:
+                                self._net_policy_seen_on_broker = True
+                                if not self.network_policy.get("updated_at"):
+                                    self.network_policy["updated_at"] = now_iso_local()
+                                net_copy = copy.deepcopy(self.network_policy)
+                            if net_copy.get("broker_primary_host") or net_copy.get("broker_secondary_host"):
+                                self._publish_json("sem6000/policies/network", net_copy, retain=True)
+
+                        self._check_observability_ttl_expiration(now)
+                        self._evaluate_recommendations_and_publish_matrix()
 
                 # Exécution permanente Niveau 1 : premier passage rapide à T+6s puis selon check_period_min (défaut 5 min)
                 with self._lock:
@@ -347,6 +382,8 @@ class SEMNetworkController:
         if ok:
             with self._lock:
                 self._had_mqtt_once = True
+                self._mqtt_connected_since_ts = time.time()
+                self._broker_virgin_checked = False
             client.subscribe(
                 [
                     ("sem6000/towers/+/status", 1),
@@ -456,6 +493,9 @@ class SEMNetworkController:
                         self.decisions.pop(plug_uid, None)
                     else:
                         self.decisions[plug_uid] = json.loads(raw)
+                        if self._broker_virgin_alert:
+                            self._broker_virgin_alert = False
+                            self._broker_virgin_note_fr = ""
                 self._notify_sse("decisions_updated")
                 return
         except Exception:
@@ -896,6 +936,9 @@ class SEMNetworkController:
                 else:
                     data = json.loads(raw)
                     self.plug_registry[plug_uid] = data
+                    if self._broker_virgin_alert:
+                        self._broker_virgin_alert = False
+                        self._broker_virgin_note_fr = ""
                     mac = normalize_mac(str(data.get("mac", "")))
                     if mac:
                         self.plug_meta_seen.setdefault(
@@ -1259,15 +1302,21 @@ class SEMNetworkController:
         )
 
         ota_info = self.get_ota_catalog_info()
+        vault_status = self.vault.get_status_summary()
         with self._lock:
             obs_pol = copy.deepcopy(self.observability_policy)
             net_pol = copy.deepcopy(self.network_policy)
             diag_cached = copy.deepcopy(self._last_diagnostics_state)
+            virgin_alert = bool(self._broker_virgin_alert)
+            virgin_note = str(self._broker_virgin_note_fr)
+        vault_status["broker_virgin_alert"] = virgin_alert
+        vault_status["broker_virgin_note_fr"] = virgin_note
         exp_ep = int(obs_pol.get("learning_expires_epoch", 0) or 0)
         obs_pol["learning_remaining_s"] = max(0, int(exp_ep - now)) if (obs_pol.get("learning_active") and exp_ep > 0) else 0
 
         return {
             "generated_at": now_iso_local(),
+            "console_version": CONSOLE_VERSION,
             "mqtt": {
                 "connected": self.mqtt_connected,
                 "broker_host": self.active_broker_host,
@@ -1280,6 +1329,7 @@ class SEMNetworkController:
             "network_policy": net_pol,
             "observability_policy": obs_pol,
             "diagnostics": diag_cached,
+            "vault": vault_status,
             "recommendations": open_recs,
             "mains_voltage_v": mains_v,
             "ota": ota_info,
@@ -1600,6 +1650,7 @@ class SEMNetworkController:
             details=clean,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe(f"tower_config_updated:{tower_uid}")
         return clean
 
     def send_tower_mode(
@@ -1890,6 +1941,7 @@ class SEMNetworkController:
             details={"registry": cur_reg, "hardware_config": cur_hw},
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe(f"plug_fiche_updated:{plug_uid}")
         self._notify_sse("plug_updated")
         return {"registry": cur_reg, "hardware_config": cur_hw}
 
@@ -1981,6 +2033,7 @@ class SEMNetworkController:
             details=dec_obj,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe(f"plug_assigned:{plug_uid}")
         self._notify_sse("decisions_updated")
         return dec_obj
 
@@ -2075,6 +2128,7 @@ class SEMNetworkController:
             details={"plug_uid": plug_uid, "mac": mac, "previous_wh": prev_wh, "new_wh": val_wh, "reason_fr": reason_fr},
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe(f"plug_index_recalibrated:{plug_uid}")
         self._notify_sse("plug_telemetry")
         return {"plug_uid": plug_uid, "previous_wh": prev_wh, "new_wh": val_wh, "new_kwh": round(val_wh / 1000.0, 3)}
 
@@ -2096,6 +2150,11 @@ class SEMNetworkController:
 
     def _republish_tower_assigned_pools(self) -> None:
         with self._lock:
+            if self._broker_virgin_alert:
+                raise ValueError(
+                    "Protection Broker Vierge active : restaurez d'abord le coffre-fort (ou acquittez l'alerte) "
+                    "pour ne pas écraser les pools locaux des Tours avec une liste vide."
+                )
             tower_uids = list(self.towers.keys())
             decisions_vals = list(self.decisions.values())
             reg_map = copy.deepcopy(self.plug_registry)
@@ -2209,6 +2268,7 @@ class SEMNetworkController:
             },
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe("park_pin_updated")
         self._notify_sse("security_updated")
         return {
             "park_pin_configured": pin_int != 0,
@@ -2287,6 +2347,7 @@ class SEMNetworkController:
             details=merged,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe("global_policy_updated")
         self._notify_sse("policy_updated")
         return merged
 
@@ -2409,6 +2470,7 @@ class SEMNetworkController:
             details=merged,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe("network_policy_updated")
         self._notify_sse("network_policy_updated")
         return merged
 
@@ -2444,6 +2506,7 @@ class SEMNetworkController:
             details=merged,
         )
         self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._save_vault_latest_safe("observability_policy_updated")
         # Rafraîchir immédiatement le bilan de cohérence avec les nouveaux seuils
         self.run_diagnostics_check(record_snapshot=False, force_tower_refresh=True)
         return merged
@@ -2509,10 +2572,13 @@ class SEMNetworkController:
             obs_pol = copy.deepcopy(self.observability_policy)
             mirrors_copy = copy.deepcopy(self.plug_energy_mirror)
             mqtt_disc = self._mqtt_disconnect_count
+            virgin_alert = bool(self._broker_virgin_alert)
+            virgin_note = str(self._broker_virgin_note_fr)
             dom_db = self._domoticz_db_path
             if dom_db is None or not dom_db.exists():
                 dom_db = resolve_domoticz_db_path()
                 self._domoticz_db_path = dom_db
+                self.vault.update_domoticz_db_path(dom_db)
 
         host_h = collect_host_health(
             sem_db_path=self.store.db_path,
@@ -2534,6 +2600,8 @@ class SEMNetworkController:
             host_health=host_h,
             domoticz_recon=dom_recon,
             gatt_warn_fail_pct=float(obs_pol.get("gatt_warn_fail_pct", 15)),
+            broker_virgin_alert=virgin_alert,
+            broker_virgin_note_fr=virgin_note,
         )
 
         # Journalisation automatique des transitions vers ALERT dans le journal de gouvernance
@@ -2616,8 +2684,9 @@ class SEMNetworkController:
 
         return {
             "bundle_schema": "sem6000_diagnostics_bundle_v1",
-            "console_version": "0.2.8",
+            "console_version": CONSOLE_VERSION,
             "generated_at": now_iso_local(),
+            "vault": snap.get("vault", {}),
             "network_policy": snap.get("network_policy", {}),
             "observability_policy": snap.get("observability_policy", {}),
             "invariants": diag["invariants"],
@@ -2902,6 +2971,535 @@ class SEMNetworkController:
             return None
         bin_path = self.ota_staging_dir / "firmware.bin"
         return bin_path if bin_path.exists() else None
+
+    # ------------------------------------------------------------------
+    # Coffre-Fort d'État MQTT Retained, Jumeaux Domoticz & Restauration (BKL-014)
+    # ------------------------------------------------------------------
+    def _capture_domoticz_devices_snapshot(self) -> Dict[str, Any]:
+        """Photographie en lecture seule (/dev/shm) les index Domoticz au moment du scellement d'un backup."""
+        try:
+            snap = self.build_network_snapshot()
+            with self._lock:
+                dom_db = self._domoticz_db_path
+                if dom_db is None or not dom_db.exists():
+                    dom_db = resolve_domoticz_db_path()
+                    self._domoticz_db_path = dom_db
+                    self.vault.update_domoticz_db_path(dom_db)
+                mirrors_copy = copy.deepcopy(self.plug_energy_mirror)
+                tol = int(self.observability_policy.get("domoticz_wh_tolerance", 15))
+            recon = reconcile_domoticz_sqlite(
+                domoticz_db_path=dom_db,
+                plugs_snapshot=snap["plugs"],
+                energy_mirrors=mirrors_copy,
+                wh_tolerance=tol,
+            )
+            if not recon.get("available"):
+                return {}
+            out: Dict[str, Any] = {}
+            for it in recon.get("items") or []:
+                p_uid = str(it.get("plug_uid") or "")
+                if p_uid:
+                    out[p_uid] = {
+                        "idx": it.get("idx"),
+                        "domoticz_name": it.get("domoticz_name"),
+                        "domoticz_wh": it.get("domoticz_wh"),
+                        "tour_wh": it.get("tour_wh"),
+                        "delta_wh": it.get("delta_wh"),
+                        "last_update": it.get("last_update"),
+                    }
+            return out
+        except Exception:
+            return {}
+
+    def _build_current_vault_bundle(
+        self,
+        *,
+        reason: str,
+        domoticz_twin: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            pin_tag = compute_pin_fingerprint_tag(self._park_pin_int)
+            policies = {
+                "global": copy.deepcopy(self.policy),
+                "observability": copy.deepcopy(self.observability_policy),
+                "network": copy.deepcopy(self.network_policy),
+            }
+            towers_cfg: Dict[str, Any] = {}
+            for t_uid, t_obj in self.towers.items():
+                cc = t_obj.get("config_current") or {}
+                entry: Dict[str, Any] = {
+                    "tower_uid": t_uid,
+                    "friendly_name": str(t_obj.get("friendly_name") or cc.get("friendly_name") or t_uid),
+                }
+                if cc.get("poll_period_sec") is not None:
+                    entry["poll_period_sec"] = int(cc["poll_period_sec"])
+                if cc.get("adv_silence_sec") is not None:
+                    entry["adv_silence_sec"] = int(cc["adv_silence_sec"])
+                if cc.get("operating_mode"):
+                    entry["operating_mode"] = str(cc["operating_mode"])
+                towers_cfg[t_uid] = entry
+
+            reg_copy = copy.deepcopy(self.plug_registry)
+            hw_copy = copy.deepcopy(self.plug_hw_desired)
+            dec_copy = copy.deepcopy(self.decisions)
+            mir_copy = copy.deepcopy(self.plug_energy_mirror)
+            for p_uid, tel in self.plug_live_telemetry.items():
+                if p_uid not in mir_copy and tel.get("energy_wh") is not None:
+                    reg_p = reg_copy.get(p_uid) or {}
+                    mir_copy[p_uid] = {
+                        "plug_uid": p_uid,
+                        "mac": reg_p.get("mac", ""),
+                        "perpetual_wh": int(tel["energy_wh"]),
+                        "last_0400_wh": 0,
+                        "last_h23_wh": 0,
+                        "last_epoch": int(tel.get("_rx_ts") or time.time()),
+                        "updated_by_tower": str(tel.get("tower_uid") or "live_telemetry"),
+                    }
+
+        return self.vault.build_backup_bundle(
+            console_version=CONSOLE_VERSION,
+            reason=reason,
+            park_pin_tag=pin_tag,
+            policies=policies,
+            towers_config=towers_cfg,
+            plug_registry=reg_copy,
+            plug_hw_desired=hw_copy,
+            decisions=dec_copy,
+            energy_mirrors=mir_copy,
+            domoticz_twin=domoticz_twin,
+        )
+
+    def _save_vault_latest_safe(self, reason: str) -> None:
+        try:
+            with self._lock:
+                if self._broker_virgin_alert:
+                    return
+            bundle = self._build_current_vault_bundle(reason=reason)
+            self.vault.save_latest(bundle)
+        except Exception:
+            pass
+
+    def _check_empty_broker_guard_and_sync_vault(self, now: float) -> None:
+        """
+        1. Après 5 s de connexion MQTT (fin de livraison des messages Retained par Mosquitto),
+           vérifie si le broker est anormalement vierge alors que latest.json contient un parc.
+        2. Sinon, initialise latest.json si absent et exécute l'ombre portée Domoticz (hourly/daily/monthly).
+        """
+        trigger_virgin_audit: Optional[str] = None
+        should_write_initial_latest = False
+
+        with self._lock:
+            if not self.mqtt_connected or self._mqtt_connected_since_ts <= 0.0:
+                return
+            if (now - self._mqtt_connected_since_ts) < 5.0:
+                return
+
+            has_live_park = bool(self.plug_registry or self.decisions)
+            if has_live_park and self._broker_virgin_alert:
+                self._broker_virgin_alert = False
+                self._broker_virgin_note_fr = ""
+
+            if not self._broker_virgin_checked:
+                self._broker_virgin_checked = True
+                if not has_live_park:
+                    latest_b = self.vault.load_latest_backup()
+                    if latest_b:
+                        s = latest_b.get("summary") or {}
+                        b_man = int(s.get("managed_plugs_count") or 0)
+                        b_reg = int(s.get("registry_plugs_count") or 0)
+                        if b_man > 0 or b_reg > 0:
+                            self._broker_virgin_alert = True
+                            self._broker_virgin_note_fr = (
+                                f"Broker Mosquitto vierge détecté au démarrage (0 prise Retained reçue), alors que le coffre-fort "
+                                f"latest.json du {latest_b.get('created_at', '?')} contient {b_reg} prise(s) dont {b_man} gérée(s). "
+                                f"Les assigned_pool des Tours sont gelés : restaurez en 1 clic depuis l'onglet Santé & Sondes."
+                            )
+                            trigger_virgin_audit = self._broker_virgin_note_fr
+
+            if not self._broker_virgin_alert and has_live_park and not self._initial_latest_written:
+                self._initial_latest_written = True
+                if self.vault.load_latest_backup() is None:
+                    should_write_initial_latest = True
+
+            virgin_now = self._broker_virgin_alert
+
+        if trigger_virgin_audit:
+            self.store.add_audit_event(
+                pillar="OBSERVED",
+                category="BROKER_VIRGIN_GUARD_ARMED",
+                actor="vault",
+                summary_fr=trigger_virgin_audit,
+            )
+            self._notify_sse("vault_alert")
+            return
+
+        if virgin_now:
+            return
+
+        if should_write_initial_latest:
+            dom_snap = self._capture_domoticz_devices_snapshot()
+            bundle = self._build_current_vault_bundle(
+                reason="initial_hydration",
+                domoticz_twin={"mode": "initial_hydration", "domoticz_devices": dom_snap},
+            )
+            self.vault.save_latest(bundle)
+            self._notify_sse("vault_updated")
+
+        created_twins = self.vault.sync_periodic_twins(
+            now_ts=now,
+            bundle_builder_fn=self._build_current_vault_bundle,
+            domoticz_devices_snapshot_fn=self._capture_domoticz_devices_snapshot,
+            broker_virgin_alert=virgin_now,
+        )
+        if created_twins:
+            for tw in created_twins:
+                tier = tw.get("tier", "")
+                should_log = tier in ("daily", "monthly")
+                if tier == "hourly" and not self._first_hourly_twin_logged:
+                    self._first_hourly_twin_logged = True
+                    should_log = True
+                if should_log:
+                    db_part = f" (jumeau de {tw['domoticz_db_file']})" if tw.get("domoticz_db_file") else ""
+                    self.store.add_audit_event(
+                        pillar="OBSERVED",
+                        category="VAULT_TWIN_SEALED",
+                        actor="vault",
+                        target_uid=str(tw.get("archive_id") or ""),
+                        summary_fr=f"Sauvegarde jumelle '{tw['archive_id']}' scellée en ZONE_GRISE{db_part}.",
+                        details=tw,
+                    )
+            self._notify_sse("vault_updated")
+
+    def create_manual_vault_backup(self, note_fr: str = "") -> Dict[str, Any]:
+        with self._lock:
+            if self._broker_virgin_alert:
+                raise ValueError(
+                    "Impossible d'écraser latest.json pendant une alerte Broker Vierge : restaurez ou acquittez d'abord l'alerte."
+                )
+        dom_snap = self._capture_domoticz_devices_snapshot()
+        reason = f"manual:{note_fr.strip()[:80]}" if note_fr.strip() else "manual_admin_snapshot"
+        bundle = self._build_current_vault_bundle(
+            reason=reason,
+            domoticz_twin={"mode": "manual_snapshot", "domoticz_devices": dom_snap},
+        )
+        saved_p = self.vault.save_latest(bundle, allow_empty_overwrite=False)
+        if saved_p is None:
+            raise ValueError("Refus d'écraser latest.json avec un parc vide (0 prise enregistrée).")
+        s = bundle.get("summary") or {}
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="VAULT_MANUAL_SNAPSHOT",
+            actor="admin",
+            target_uid="latest.json",
+            summary_fr=(
+                f"Coffre-fort sauvegardé manuellement dans latest.json "
+                f"({s.get('managed_plugs_count', 0)} prise(s) gérée(s), SHA-256 {bundle['payload_sha256'][:10]}…)."
+            ),
+            details={"archive_id": "latest.json", "summary": s, "sha256": bundle["payload_sha256"]},
+        )
+        if self.mqtt_connected:
+            self._publish_json("sem6000/events/governance", ev, retain=False)
+        self._notify_sse("vault_updated")
+        return {
+            "archive_id": "latest.json",
+            "path": str(saved_p),
+            "created_at": bundle["created_at"],
+            "summary": s,
+            "payload_sha256": bundle["payload_sha256"],
+        }
+
+    def list_vault_archives(self) -> Dict[str, Any]:
+        status = self.vault.get_status_summary()
+        with self._lock:
+            status["broker_virgin_alert"] = bool(self._broker_virgin_alert)
+            status["broker_virgin_note_fr"] = str(self._broker_virgin_note_fr)
+        return {
+            "status": status,
+            "archives": self.vault.list_archives(),
+        }
+
+    def get_vault_archive_bundle(self, archive_id: str = "latest.json") -> Dict[str, Any]:
+        return self.vault.load_archive_by_id(archive_id)
+
+    def dismiss_broker_virgin_alert(self) -> Dict[str, Any]:
+        """Permet à l'administrateur d'acquitter volontairement un départ à neuf sur broker vide."""
+        with self._lock:
+            self._broker_virgin_alert = False
+            self._broker_virgin_note_fr = ""
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="BROKER_VIRGIN_GUARD_DISMISSED",
+            actor="admin",
+            summary_fr="Alerte Broker Vierge acquittée manuellement par l'administrateur (démarrage sur parc vierge autorisé).",
+        )
+        if self.mqtt_connected:
+            self._publish_json("sem6000/events/governance", ev, retain=False)
+        self.run_diagnostics_check(record_snapshot=False)
+        self._notify_sse("vault_updated")
+        return {"dismissed": True}
+
+    def _resolve_restore_source_bundle(
+        self,
+        *,
+        archive_id: str = "",
+        uploaded_bundle: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        if uploaded_bundle is not None:
+            return ("fichier_importe.json", verify_and_normalize_backup(uploaded_bundle))
+        arc = str(archive_id or "latest.json").strip()
+        return (arc, self.vault.load_archive_by_id(arc))
+
+    def preview_vault_restore(
+        self,
+        *,
+        archive_id: str = "",
+        uploaded_bundle: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        source_label, bundle = self._resolve_restore_source_bundle(
+            archive_id=archive_id,
+            uploaded_bundle=uploaded_bundle,
+        )
+        snap = self.build_network_snapshot()
+        with self._lock:
+            pin_tag = compute_pin_fingerprint_tag(self._park_pin_int)
+            mirrors_copy = copy.deepcopy(self.plug_energy_mirror)
+            reg_copy = copy.deepcopy(self.plug_registry)
+            tol = int(self.observability_policy.get("domoticz_wh_tolerance", 15))
+            dom_db = self._domoticz_db_path
+            if dom_db is None or not dom_db.exists():
+                dom_db = resolve_domoticz_db_path()
+                self._domoticz_db_path = dom_db
+
+        # Bâtir la liste synthétique de toutes les prises (live + archive) pour interroger domoticz.db sur les 10 prises
+        b_reg = (bundle.get("governance") or {}).get("plug_registry") or {}
+        b_dec = (bundle.get("governance") or {}).get("decisions") or {}
+        plugs_for_recon = list(snap["plugs"])
+        known_uids = {p["plug_uid"] for p in plugs_for_recon}
+        for p_uid, r_obj in b_reg.items():
+            if p_uid not in known_uids and isinstance(r_obj, dict):
+                d_obj = b_dec.get(p_uid) or {}
+                plugs_for_recon.append(
+                    {
+                        "plug_uid": p_uid,
+                        "mac": r_obj.get("mac", ""),
+                        "friendly_name": r_obj.get("friendly_name", p_uid),
+                        "admin_state": d_obj.get("admin_state") or r_obj.get("admin_state", "MANAGED"),
+                        "assigned_tower_uid": d_obj.get("assigned_tower_uid", ""),
+                    }
+                )
+
+        dom_recon = reconcile_domoticz_sqlite(
+            domoticz_db_path=dom_db,
+            plugs_snapshot=plugs_for_recon,
+            energy_mirrors=mirrors_copy,
+            wh_tolerance=tol,
+        )
+        preview = build_restore_preview(
+            backup_bundle=bundle,
+            current_pin_tag=pin_tag,
+            live_mirrors=mirrors_copy,
+            live_registry=reg_copy,
+            domoticz_recon=dom_recon,
+            wh_tolerance=tol,
+        )
+        preview["source_label"] = source_label
+        return preview
+
+    def execute_vault_restore(
+        self,
+        *,
+        mode: str,
+        archive_id: str = "",
+        uploaded_bundle: Optional[Dict[str, Any]] = None,
+        force_ack: bool = False,
+    ) -> Dict[str, Any]:
+        clean_mode = str(mode or "").strip().upper()
+        if clean_mode not in ("CONFIG_ONLY", "FULL_DISASTER"):
+            raise ValueError("Mode de restauration invalide (attendu : CONFIG_ONLY ou FULL_DISASTER).")
+        if not self.mqtt_connected:
+            raise ValueError("Broker MQTT non connecté : impossible de publier la restauration sur Mosquitto.")
+
+        source_label, bundle = self._resolve_restore_source_bundle(
+            archive_id=archive_id,
+            uploaded_bundle=uploaded_bundle,
+        )
+        preview = self.preview_vault_restore(
+            archive_id=archive_id,
+            uploaded_bundle=uploaded_bundle,
+        )
+
+        if clean_mode == "FULL_DISASTER":
+            m2 = preview["mode2_full_disaster"]
+            if m2.get("blocked"):
+                raise ValueError(str(m2.get("block_reason_fr") or "Mode 2 bloqué par la protection anti-rebond Domoticz."))
+            if m2.get("requires_force_ack") and not force_ack:
+                raise ValueError(
+                    "Confirmation explicite requise : domoticz.db sur disque possède encore des index supérieurs à cette archive. "
+                    "Restaurez d'abord le fichier .db Domoticz jumeau (ou cochez la case de forçage Domoticz arrêté)."
+                )
+
+        gov = bundle.get("governance") or {}
+        met = bundle.get("metrology") or {}
+        policies_in = gov.get("policies") or {}
+        towers_in: Dict[str, Any] = gov.get("towers_config") or {}
+        reg_in: Dict[str, Any] = gov.get("plug_registry") or {}
+        hw_in: Dict[str, Any] = gov.get("plug_hardware_config") or {}
+        dec_in: Dict[str, Any] = gov.get("decisions") or {}
+        mir_in: Dict[str, Any] = met.get("energy_mirrors") or {}
+
+        # 1. Désarmer le bouclier Broker Vierge et restaurer l'état mémoire + politiques
+        with self._lock:
+            self._broker_virgin_alert = False
+            self._broker_virgin_note_fr = ""
+
+            if isinstance(policies_in.get("global"), dict):
+                self.policy = self._merge_policy(policies_in["global"])
+                self._policy_seen_on_broker = True
+            if isinstance(policies_in.get("observability"), dict):
+                self.observability_policy = self._merge_observability_policy(policies_in["observability"])
+                self._obs_policy_seen_on_broker = True
+            if isinstance(policies_in.get("network"), dict):
+                self.network_policy = self._merge_network_policy(policies_in["network"])
+                self._net_policy_seen_on_broker = True
+
+            pol_glob_pub = copy.deepcopy(self.policy)
+            pol_obs_pub = copy.deepcopy(self.observability_policy)
+            pol_net_pub = copy.deepcopy(self.network_policy)
+
+            for t_uid, t_cfg in towers_in.items():
+                if not isinstance(t_cfg, dict):
+                    continue
+                slot = self._ensure_tower_slot(t_uid)
+                if t_cfg.get("friendly_name"):
+                    slot["friendly_name"] = str(t_cfg["friendly_name"])[:39]
+
+            for p_uid, r_obj in reg_in.items():
+                if not isinstance(r_obj, dict):
+                    continue
+                clean_r = copy.deepcopy(r_obj)
+                clean_r["plug_uid"] = p_uid
+                self.plug_registry[p_uid] = clean_r
+                mac = normalize_mac(str(clean_r.get("mac") or ""))
+                if mac:
+                    self.plug_meta_seen.setdefault(
+                        p_uid,
+                        {
+                            "plug_uid": p_uid,
+                            "mac": mac,
+                            "hw": str(clean_r.get("hw") or "?"),
+                            "first_seen_ts": time.time(),
+                            "last_seen_ts": 0.0,
+                        },
+                    )
+
+            for p_uid, h_obj in hw_in.items():
+                if isinstance(h_obj, dict):
+                    self.plug_hw_desired[p_uid] = copy.deepcopy(h_obj)
+
+            for p_uid, d_obj in dec_in.items():
+                if isinstance(d_obj, dict):
+                    clean_d = copy.deepcopy(d_obj)
+                    clean_d["plug_uid"] = p_uid
+                    self.decisions[p_uid] = clean_d
+
+        # 2. Réhydratation Retained sur Mosquitto (Politiques, Registre, Hardware Desired, Décisions, Pools)
+        self._publish_json("sem6000/policies/global", pol_glob_pub, retain=True)
+        self._publish_json("sem6000/policies/observability", pol_obs_pub, retain=True)
+        if pol_net_pub.get("broker_primary_host") or pol_net_pub.get("broker_secondary_host"):
+            self._publish_json("sem6000/policies/network", pol_net_pub, retain=True)
+
+        for t_uid, t_cfg in towers_in.items():
+            if not isinstance(t_cfg, dict):
+                continue
+            t_cmd: Dict[str, Any] = {}
+            if t_cfg.get("friendly_name"):
+                t_cmd["friendly_name"] = str(t_cfg["friendly_name"])[:39]
+            if t_cfg.get("poll_period_sec") is not None:
+                p_sec = int(t_cfg["poll_period_sec"])
+                if 5 <= p_sec <= 600:
+                    t_cmd["poll_period_sec"] = p_sec
+            if t_cfg.get("adv_silence_sec") is not None:
+                a_sec = int(t_cfg["adv_silence_sec"])
+                if 2 <= a_sec <= 120:
+                    t_cmd["adv_silence_sec"] = a_sec
+            if t_cmd:
+                self._publish_json(f"sem6000/towers/{t_uid}/config", t_cmd, retain=False)
+
+        for p_uid, r_obj in reg_in.items():
+            if isinstance(r_obj, dict):
+                self._publish_json(f"sem6000/plugs/{p_uid}/registry", r_obj, retain=True)
+
+        for p_uid, h_obj in hw_in.items():
+            if isinstance(h_obj, dict):
+                self._publish_json(f"sem6000/plugs/{p_uid}/hardware_config", h_obj, retain=True)
+
+        for p_uid, d_obj in dec_in.items():
+            if isinstance(d_obj, dict):
+                self._publish_json(f"sem6000/decisions/assignments/{p_uid}", d_obj, retain=True)
+
+        self._republish_tower_assigned_pools()
+
+        # 3. Compartiment Métrologique (UNIQUEMENT en Mode 2 FULL_DISASTER)
+        restored_indexes_count = 0
+        if clean_mode == "FULL_DISASTER":
+            for p_uid, m_obj in mir_in.items():
+                if not isinstance(m_obj, dict) or m_obj.get("perpetual_wh") is None:
+                    continue
+                val_wh = int(m_obj["perpetual_wh"])
+                clean_m = copy.deepcopy(m_obj)
+                clean_m["plug_uid"] = p_uid
+                clean_m["perpetual_wh"] = val_wh
+                with self._lock:
+                    self.plug_energy_mirror[p_uid] = clean_m
+                    if p_uid in self.plug_live_telemetry:
+                        self.plug_live_telemetry[p_uid]["energy_wh"] = val_wh
+                        self.plug_live_telemetry[p_uid]["energy_kwh"] = round(val_wh / 1000.0, 3)
+                self._publish_json(f"sem6000/plugs/{p_uid}/energy_mirror", clean_m, retain=True, qos=1)
+                self._publish_json(
+                    f"sem6000/plugs/{p_uid}/cmd/set_index_wh",
+                    {"perpetual_wh": val_wh},
+                    retain=False,
+                    qos=1,
+                )
+                restored_indexes_count += 1
+
+        self._save_vault_latest_safe(f"restored_{clean_mode.lower()}:{source_label}")
+
+        mode_fr = (
+            "Mode 1 (Configuration & Affectations seules — index Wh préservés)"
+            if clean_mode == "CONFIG_ONLY"
+            else f"Mode 2 (Catastrophe Coordonnée — Config + {restored_indexes_count} compteur(s) Wh forcés)"
+        )
+        ev = self.store.add_audit_event(
+            pillar="DECISION",
+            category="VAULT_RESTORED",
+            actor="admin",
+            target_uid=source_label,
+            summary_fr=(
+                f"Restauration du coffre-fort '{source_label}' ({bundle.get('created_at', '?')}) exécutée en {mode_fr} : "
+                f"{len(reg_in)} prise(s), {len(dec_in)} décision(s), {len(towers_in)} Tour(s)."
+            ),
+            details={
+                "source": source_label,
+                "mode": clean_mode,
+                "archive_created_at": bundle.get("created_at"),
+                "restored_plugs": len(reg_in),
+                "restored_decisions": len(dec_in),
+                "restored_indexes_count": restored_indexes_count,
+            },
+        )
+        self._publish_json("sem6000/events/governance", ev, retain=False)
+        self.run_diagnostics_check(record_snapshot=False, force_tower_refresh=True)
+        self._notify_sse("vault_restored")
+
+        return {
+            "source": source_label,
+            "mode": clean_mode,
+            "restored_plugs": len(reg_in),
+            "restored_decisions": len(dec_in),
+            "restored_towers": len(towers_in),
+            "restored_indexes_count": restored_indexes_count,
+        }
 
     # ------------------------------------------------------------------
     # Diffusion Temps Réel Server-Sent Events (SSE)
