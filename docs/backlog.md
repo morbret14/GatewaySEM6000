@@ -29,13 +29,13 @@ Ce document constitue la **mémoire vivante et horodatée des idées, scénarios
 | **[BKL-005](#bkl-005--services-métier-intelligents-dérivés-des-profils-énergétiques)** | Services métier intelligents (Fin de cycle LL/SL, Santé Congélateur, Charge VE, Mode Labo/Loupe, Délestage) | Services Domotiques | `IDÉE / RÉFLEXION` | 2026-12-06 |
 | **[BKL-006](#bkl-006--polissages-techniques-différés-sur-lexistant-couche-2)** | Polissages techniques différés identifiés sur `ManagedSEM6000 v0.2.0` | Qualité Code Embarqué | `ANALYSÉE (ATTENTE ANCRAGE)` | 2026-12-06 |
 | **[BKL-007](#bkl-007--supervision--pilotage-des-semcontroltower-dans-domoticz--failover-autonome-multi-tours)** | Supervision & Pilotage des `SEMControlTower` dans Domoticz + Réorganisation autonome Multi-Tours (Tour HS / Ajout à chaud) | Architecture Réseau & Haute Dispo | `IDÉE / RÉFLEXION` | 2026-12-07 |
-| **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
+| **[BKL-008](#bkl-008--bootstrap-zéro-config-uid-matériel-immuable-double-wi-fi-mdns-avahi--lexique-sobre)** | Bootstrap « Zéro Config » (UID matériel immuable, double Wi-Fi NVS/MQTT, découverte broker `mDNS` Avahi, config JSON `Retained` & Lexique sobre) | Architecture Système & Exploitation | `IMPLÉMENTÉE & INTÉGRÉE SSOT` | 2026-12-08 |
 | **[BKL-009](#bkl-009--sélection-multi-interfaces-du-serveur-mqtt-ethernet-vs-wi-fi-portabilité--bascule-semcontroltower)** | Sélection multi-interfaces du serveur MQTT (`Ethernet` vs `Wi-Fi` dual-homed), portabilité multi-hôtes & impact `SEMControlTower` | Réseau, Portabilité & Résilience | `IMPLÉMENTÉE & INTÉGRÉE SSOT (v0.2.8)` | 2026-12-09 |
 | **[BKL-010](#bkl-010--console-web-semnetworkcontroller--gouvernance-mqtt-à-4-piliers)** | Console Web dédiée (`SEMNetworkController`) & Gouvernance autonome supervisée à 4 piliers (*Observé / Politiques / Recommandations / Décisions*) | Supervision, Gouvernance & IHM | `IMPLÉMENTÉE (Jalons 1–3 en Prod RPi4, v0.2.5)` | 2026-12-15 |
 | **[BKL-011](#bkl-011--import-rétroactif-des-historiques-excel-historiques-dans-domoticz-sqlite)** | Import rétroactif des historiques mensuels Excel dans la base SQLite de Domoticz | Historique & Métrologie | `IDÉE EN MATURATION` | 2026-12-16 |
-| **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `ANALYSÉE (PRÊTE À CODER)` | 2026-12-23 |
+| **[BKL-012](#bkl-012--résorption-des-baisses-dindex-face-à-total_increasing-domoticz-gel-monotone--durcissements-rpi-4)** | Résorption des baisses d'index face à `total_increasing` Domoticz (« Gel monotone » vs Réparation Offline) & Durcissements Exploitation RPi 4 | Métrologie, Sécurité & Exploitation | `PARTIELLEMENT IMPLÉMENTÉE` | 2026-12-23 |
 | **[BKL-013](#bkl-013--observabilité-système-sondes-déterministes-réconciliation-domoticz--bundle-diagnostic-json)** | Observabilité complète, Sondes déterministes (Tours + GATT + RPi 4), Réconciliateur Domoticz & Bundle Diagnostic JSON | Observabilité, Fiabilité & Qualité | `IMPLÉMENTÉE & INTÉGRÉE SSOT (v0.2.7)` | 2026-12-24 |
-| **[BKL-014](#bkl-014--coffre-fort-détat-mqtt-retained-sauvegardes-jumelles-domoticz-hourly--daily--monthly--restauration-catastrophe-1-clic)** | Coffre-Fort d'État `MQTT Retained`, Sauvegardes Jumelles Domoticz (`hourly / daily / monthly`) & Restauration Catastrophe 1-Clic | Résilience, Sauvegarde & Exploitation | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-31 |
+| **[BKL-014](#bkl-014--coffre-fort-détat-mqtt-retained-sauvegardes-jumelles-domoticz-hourly--daily--monthly--restauration-catastrophe-1-clic)** | Coffre-Fort d'État `MQTT Retained`, Sauvegardes Jumelles Domoticz (`hourly / daily / monthly`) & Restauration Catastrophe 1-Clic | Résilience, Sauvegarde & Exploitation | `IMPLÉMENTÉE & INTÉGRÉE (v0.2.9)` | 2026-12-31 |
 | **[BKL-015](#bkl-015--sentinelle-santé-froid-auto-apprenante-profil_froid-protection-relais--widget-dalerte-domoticz)** | Sentinelle Santé Froid Auto-Apprenante (`PROFIL_FROID` multi-congélateurs *Cuisine* & *Cave*, cycles *No-Frost*, protection Relais & Widget `Alert` Domoticz) | Services Domotiques & Sécurité Alimentaire | `PRÊTE À SPÉCIFIER / CODER` | 2026-12-31 |
 
 ---
@@ -125,7 +125,7 @@ Dans la vie réelle d'une installation domotique sur plusieurs années, trois é
 
 ### BKL-004 — Polling Dynamique Adaptatif par Profil de Charge & Poll Léger (`0x0400`)
 
-* **Statut :** `IDÉE / RÉFLEXION`
+* **Statut :** `PARTIELLEMENT IMPLÉMENTÉE` *(Livrés : `--timeout-graceful-shutdown 2` dans `install_rpi4.sh` et `repair_theoule_domoticz.py --auto-tour-wh --clamp` ; Restent à implémenter : Gel monotone à chaud, pause GATT ciblée par prise, reverse-proxy HTTPS et ACL Mosquitto)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
   * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.0` (actuellement 1 seul mode `pollCycle()` complet exécuté à période fixe dans `exp_24` : 15 s / 30 s / 60 s).
   * Parc cible : **10 prises** mixtes (`HW 2.0` MTU 23 + `HW 3.0` MTU 160) partageant l'antenne 2,4 GHz de l'ESP32-S3 avec le Wi-Fi.
@@ -162,7 +162,7 @@ Adapter dynamiquement et individuellement la période de scrutation $T_{\text{po
 
 ### BKL-005 — Services Métier Intelligents Dérivés des Profils Énergétiques
 
-* **Statut :** `IDÉE / RÉFLEXION`
+* **Statut :** `PARTIELLEMENT IMPLÉMENTÉE` *(Livrés : `--timeout-graceful-shutdown 2` dans `install_rpi4.sh` et `repair_theoule_domoticz.py --auto-tour-wh --clamp` ; Restent à implémenter : Gel monotone à chaud, pause GATT ciblée par prise, reverse-proxy HTTPS et ACL Mosquitto)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-06`) :**
   * Idées issues des discussions des `05/12/2026` et `06/12/2026` autour de la valorisation des mesures temps réel et des historiques en Couche 3 / Domoticz.
 
@@ -200,7 +200,7 @@ Adapter dynamiquement et individuellement la période de scrutation $T_{\text{po
 
 ### BKL-007 — Supervision & Pilotage des `SEMControlTower` dans Domoticz + Failover Autonome Multi-Tours
 
-* **Statut :** `IDÉE / RÉFLEXION`
+* **Statut :** `PARTIELLEMENT IMPLÉMENTÉE` *(Livrés : `--timeout-graceful-shutdown 2` dans `install_rpi4.sh` et `repair_theoule_domoticz.py --auto-tour-wh --clamp` ; Restent à implémenter : Gel monotone à chaud, pause GATT ciblée par prise, reverse-proxy HTTPS et ACL Mosquitto)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-07`) :**
   * `SEM6000Device` : **`v0.4.1`** (scellé).
   * `ManagedSEM6000` : **`v0.2.1`** (ajout `acknowledgeAnomaly()` validé sur banc réel).
@@ -242,7 +242,7 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 
 ### BKL-008 — Bootstrap « Zéro Config » (UID Matériel Immuable, Double Wi-Fi, `mDNS` Avahi & Lexique Sobre)
 
-* **Statut :** `PRÊTE À SPÉCIFIER / CODER` -> `IMPLÉMENTÉE & INTÉGRÉE SSOT`
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT`
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-08`) :**
   * `SEM6000Device` : **`v0.4.1`** | `ManagedSEM6000` : **`v0.2.1`** | `SEMControlTower` : **`v0.2.0`** (refactorisée avec le lexique technique sobre).
   * Infrastructure RPi 4 opérationnelle : **`Domoticz v2026.3 (build 18349)`** connecté en local à **`Mosquitto`** (`127.0.0.1:1883`) via **`MQTT Auto Discovery Client Gateway with LAN interface`** + annonce réseau **`avahi-daemon`** (`_sem6000-mqtt._tcp` sur port `1883`).
@@ -265,7 +265,7 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 
 ### BKL-009 — Sélection Multi-Interfaces du Serveur MQTT (`Ethernet` vs `Wi-Fi`), Portabilité & Bascule `SEMControlTower`
 
-* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT` *(Livré le `2026-12-31` dans `SEMTowerMqttNode v0.2.8` & `Console Web v0.2.8` via la Piste B zéro-modification Linux : politique `sem6000/policies/network` auto-dérivée de `SEM_MQTT_HOSTS` hors loopback, sonde TCP LWIP non bloquante `750-800 ms`, bascule à chaud sans reboot vers l'interface Ethernet Primaire `.38`, failover `25 s` vers le Wi-Fi Secours `.58`, failback automatique `5 min`, plus respect effectif du délai de grâce `tower_offline_failover_sec = 180 s` dans `SEMNetworkController`. Point de surveillance restant via les sondes `BKL-013` : vérifier sur 24h si `mqtt_disconnects` tombe à `0` ou si un réglage `arp_ignore=1` est utile sur le RPi 4.)*
+* **Statut :** `IMPLÉMENTÉE & INTÉGRÉE SSOT` *(Livré le `2026-12-31` dans `SEMTowerMqttNode v0.2.8` & `Console Web v0.2.8` via la Piste B zéro-modification Linux : politique `sem6000/policies/network` auto-dérivée de `SEM_MQTT_HOSTS` hors loopback, sonde TCP LWIP non bloquante `750-800 ms`, bascule à chaud sans reboot vers l'interface Ethernet Primaire `.38`, failover `25 s` vers le Wi-Fi Secours `.58`, failback automatique `5 min`, plus respect effectif du délai de grâce `tower_offline_failover_sec = 180 s` dans `SEMNetworkController`. Validé sur 24h via les sondes `BKL-013` le `2027-01-01` : `mqtt_disconnects = 0` et `wifi_disconnects = 0` sur les 3 Tours.)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-09`) :**
   * `SEM6000Device` : **`v0.4.1`** | `ManagedSEM6000` : **`v0.2.1`** | `SEMControlTower` : **`v0.2.0`** | `SEMTowerMqttNode` : **`v0.1.0`** (client `<mqtt_client.h>` et résolution `<mdns.h>` natifs ESP-IDF, validés en endurance 46 min dans `exp_27` avec `Heap libre = 141.0 Ko` strictement stable sur >107 000 trames BLE).
   * Serveur hôte actuel : **Raspberry Pi 4** sous Raspberry Pi OS (*Bookworm*, `NetworkManager` actif), raccordé simultanément au même sous-réseau LAN `192.168.2.0/24` par **Ethernet Gigabit (`eth0 = .38`)** et par **Wi-Fi (`wlan0 = .58`, éloigné de la box)**, hébergeant `Mosquitto` (`0.0.0.0:1883`), `avahi-daemon` et `Domoticz v2026.3 (build 18349)`.
@@ -321,7 +321,7 @@ La combinaison **Binaire Unique + Radar Passif croisé sur chaque Tour + États 
 
 ### BKL-012 — Résorption des Baisses d'Index face à `total_increasing` Domoticz (« Gel Monotone ») & Durcissements RPi 4
 
-* **Statut :** `IDÉE / RÉFLEXION`
+* **Statut :** `PARTIELLEMENT IMPLÉMENTÉE` *(Livrés : `--timeout-graceful-shutdown 2` dans `install_rpi4.sh` et `repair_theoule_domoticz.py --auto-tour-wh --clamp` ; Restent à implémenter : Gel monotone à chaud, pause GATT ciblée par prise, reverse-proxy HTTPS et ACL Mosquitto)*
 * **Contexte Technique à la Date d'Enregistrement (`2026-12-23`) :**
   * `SEM6000Device v0.4.1` | `ManagedSEM6000 v0.2.4` | `SEMControlTower v0.3.2` | `SEMTowerMqttNode v0.2.5` | `Console Web v0.2.5` (en service `systemd` `sem6000-web` sur Raspberry Pi 4 avec authentification HTTP Basic et déploiement OTA HTTP à manifeste déterministe).
   * Fait avéré sur `Domoticz v2026.3 (build 18349)` lors de l'incident *Théoule* (`Idx=89`) du `2026-12-23` : les capeurs `MQTT Auto-Discovery` déclarés en `"state_class": "total_increasing"` interprètent toute **diminution** d'index reçue à chaud sur MQTT comme une remise à zéro matérielle du compteur et **additionnent** la nouvelle valeur au précédent maximum (`Max_précédent + Nouvel_index`), provoquant un rebond catastrophique.
